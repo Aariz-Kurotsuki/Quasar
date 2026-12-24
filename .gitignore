@@ -1,0 +1,4 @@
+/atlas-disk
+/tests/test_core
+*.o
+*.core
