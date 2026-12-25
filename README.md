@@ -81,10 +81,12 @@ allocated size. The JSON report contains `node`, `contract`, `version`,
 - **Rescan** or **F5** rescans the same root (cancelling any scan in flight).
 - **q** or **Ctrl+Q** closes the window.
 
-### Status and constellation mesh
+## Integration
 
-While the window is open, `<cache>/atlas-disk/status.json` is written
-atomically (`ATLAS_CACHE_DIR`, else `XDG_CACHE_HOME`, else `~/.cache`):
+ATLAS Disk is a node in the ATLAS constellation (contract v1).
+
+**Publishes:** while the window is open, `<cache>/atlas-disk/status.json` is
+written atomically (`ATLAS_CACHE_DIR`, else `XDG_CACHE_HOME`, else `~/.cache`):
 
 ```json
 {"node":"atlas-disk","contract":1,"version":"0.1.0","present":true,"pid":1234,
@@ -94,10 +96,19 @@ atomically (`ATLAS_CACHE_DIR`, else `XDG_CACHE_HOME`, else `~/.cache`):
 
 `state` is `scanning` while a scan runs and `idle` when it finishes; live
 progress is written at most four times a second. The file is removed on exit,
-and `--status --json` prints it (or a `present:false` object). `--mesh` reads
-sibling status files for ATLAS Terminal, ATEX, AT-Find, ATLAS Edit and ATLAS
-Monitor at startup/focus only — dead pids, malformed JSON and wrong node ids
-fail closed.
+and `--status --json` prints it (or a `present:false` object).
+
+**Consumes (optional):** `--mesh` reads the contract-v1 status files of
+sibling nodes — ATLAS Terminal, ATEX, AT-Find, ATLAS Edit and ATLAS Monitor
+— from the same cache root. Dead pids, malformed JSON and wrong node ids fail
+closed; AT-Find is allowed to have no pid. Nothing is polled or spawned.
+
+**One-line hooks for other nodes:**
+
+```sh
+atlas-disk --status --json   # {"node":"atlas-disk","contract":1,...,"present":true|false}
+atlas-disk --mesh --json     # {"node":"atlas-disk",...,"mesh":{...}}
+```
 
 ## Limitations in 0.1.0
 
