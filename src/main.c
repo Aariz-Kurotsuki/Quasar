@@ -29,10 +29,11 @@ static unsigned long long now_ms(void) {
 }
 
 static void print_help(const char *prog) {
-    printf("ATLAS Disk %s — lightweight disk-usage treemap\n"
+    printf("Quasar (atlas-disk) %s — disk-usage treemap for the ATLAS desktop\n"
            "Usage: %s [options] [path]\n\n"
            "Options:\n"
-           "  --ui               open the treemap window\n"
+           "  --ui               open the window (no path shows the location\n"
+           "                     chooser; a path scans it directly)\n"
            "  --json             print the report as JSON\n"
            "  --depth N          report depth (default 2, 0 = summary only)\n"
            "  --top N            children per directory (default 12, 0 = all)\n"
@@ -45,6 +46,7 @@ static void print_help(const char *prog) {
 
 int main(int argc, char **argv) {
     const char *path = NULL;
+    bool path_given = false;
     bool json = false;
     bool ui = false;
     bool status = false;
@@ -88,6 +90,7 @@ int main(int argc, char **argv) {
             return 2;
         } else if (!path) {
             path = a;
+            path_given = true;
         } else {
             fprintf(stderr, "atlas-disk: only one path may be given\n");
             return 2;
@@ -107,15 +110,15 @@ int main(int argc, char **argv) {
         return disk_status_print_json();
     }
     if (mesh) return disk_mesh_print(json);
-    if (!path || !path[0]) path = ".";
 
     if (ui) {
         if (json) {
             fprintf(stderr, "atlas-disk: --ui and --json cannot be combined\n");
             return 2;
         }
-        return disk_ui_run(path);
+        return disk_ui_run(path_given ? path : NULL);
     }
+    if (!path || !path[0]) path = ".";
 
     DiskProgress prog;
     disk_progress_init(&prog);

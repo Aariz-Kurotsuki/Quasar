@@ -1,17 +1,27 @@
-# ATLAS Disk
+# Quasar
 
-A small, fast disk-usage treemap for the ATLAS desktop, written from scratch in
-C99 with only GTK3, Cairo and Pango for the window.
+Quasar is the ATLAS disk-usage treemap, built in C99 with GTK3, Cairo and
+Pango.
 
-![ATLAS Disk showing the ATLAS header, HUD stat tiles, volume meter, mono treemap, largest-items panel and a hover card for a hovered file](docs/atlas-disk.png)
+![Quasar showing the ATLAS header, HUD stat tiles, volume meter, mono treemap, largest-items panel and a hover card for a hovered file](docs/atlas-disk.png)
 
-ATLAS Disk does not call `du`, `find` or any desktop disk-analyzer library. The
-directory walker, hardlink table, JSON helper, squarified treemap layout and
-Cairo renderer are its own, in a few thousand lines of readable C.
+Quasar walks directories itself rather than shelling out to `du`, `find` or a
+desktop disk-analyzer library. The directory walker, hardlink table, JSON
+helper, squarified treemap layout and Cairo renderer are its own C modules.
 
 ## What makes it different
 
-- **ATLAS-native window** — a custom header with a Cairo treemap logo, Back/Up,
+- **Home page** — `atlas-disk --ui` with no path opens the Quasar home screen.
+  Tick the locations to scan (Home, common folders that exist such as Desktop,
+  Documents, Downloads, Pictures, Music, Videos and Projects, plus Root), use
+  **Check all**, or add any folder with **Other folder…**. The ticked folders
+  are scanned together into one treemap rooted at **Selected locations**.
+  Passing a path (`atlas-disk --ui PATH`) scans that path directly. The header
+  Home button, `Ctrl+H` or `H` returns to the home screen, and the home screen
+  supports **Analyze** (`Enter`), checkbox toggling (`Space`) and an
+  indeterminate **Check all** state.
+- **ATLAS-native window** — a custom header with a Cairo treemap logo, Home,
+  Back/Up,
   Allocated/Apparent mode, Rescan, Terminal and Settings icon buttons, a
   clickable breadcrumb strip, six HUD stat tiles and a volume-usage meter.
 - **Own scanner, no daemon** — a single event-driven UI process (or a
@@ -37,7 +47,7 @@ Cairo renderer are its own, in a few thousand lines of readable C.
   cancellation; Rescan or F5 starts a fresh scan, and the previous result
   stays visible until the new one finishes.
 - **Constellation-aware** — publishes a contract-v1 `status.json`, exposes
-  sibling ATLAS nodes (Terminal, ATEX, AT-Find, Edit, Monitor) passively from
+  sibling ATLAS nodes (Terminal, ATEX, AT-Find, Lyra, Orion) passively from
   their status files through the `--status`/`--mesh` CLI views, and opens the
   folder in view in ATLAS Terminal with one click (or `Ctrl+T`) when
   `atlas-terminal` is installed.
@@ -66,7 +76,8 @@ atlas-disk                         # text report for the current directory
 atlas-disk ~/Projects --depth 2    # limit report depth (0 = summary only)
 atlas-disk --top 8 /var            # children shown per directory (0 = all)
 atlas-disk --json /home | jq .     # machine-readable tree
-atlas-disk --ui ~/Downloads        # open the treemap window
+atlas-disk --ui                    # open the home screen and choose locations
+atlas-disk --ui ~/Downloads        # scan ~/Downloads directly
 atlas-disk --status --json         # published contract-v1 status
 atlas-disk --mesh                  # sibling ATLAS nodes (text)
 atlas-disk --mesh --json           # sibling ATLAS nodes (JSON)
@@ -89,13 +100,16 @@ allocated size. The JSON report contains `node`, `contract`, `version`,
   to the folder that contains it).
 - **Breadcrumbs** above the HUD jump straight to any ancestor inside the
   scanned root.
+- **Home screen** — the header Home button, `H` or `Ctrl+H` returns to the
+  location chooser without closing the window. On the home screen, `Space`
+  toggles the focused checkbox and `Enter` runs **Analyze**.
 - **Back** / **Alt+Left** / mouse back button returns through zoom history;
   **Up** / **Backspace** / **Esc** goes to the parent folder inside the
   scanned root; **Home** returns to the scanned root.
 - **Allocated / Apparent** switches the area weight between allocated blocks
   and apparent file size.
-- **Rescan** or **F5** (or `r`) rescans the same root, cancelling any scan in
-  flight.
+- **Rescan** or **F5** (or `r`) rescans the same root or the same selected
+  locations, cancelling any scan in flight.
 - **F9** shows or hides the largest-items panel.
 - **Terminal** or **Ctrl+T** opens the folder currently in view in ATLAS
   Terminal (spawned in that folder; a clear message appears if
@@ -109,7 +123,7 @@ allocated size. The JSON report contains `node`, `contract`, `version`,
 
 ### Themes
 
-![ATLAS Disk in the White · Blue theme with the same hover card and accent-tinted tiles](docs/atlas-disk-white.png)
+![Quasar in the White · Blue theme with the same hover card and accent-tinted tiles](docs/atlas-disk-white.png)
 
 `Black` and `White` keep the canvas, cards and tiles monochrome. `Black · Blue`,
 `Black · Gold`, `Black · Rose`, `White · Blue`, `White · Gold` and
@@ -120,7 +134,10 @@ details with the accent hue. Legacy ids (`ice`, `blue`, `aurora`, `gold`,
 
 ## Integration
 
-ATLAS Disk is a node in the ATLAS constellation (contract v1).
+Quasar is a node in the ATLAS constellation (contract v1) under the node id
+`atlas-disk`. The user-facing name is Quasar; the binary, desktop file,
+config/cache/state directories and node id remain `atlas-disk` for
+compatibility.
 
 **Publishes:** while the window is open, `<cache>/atlas-disk/status.json` is
 written atomically (`ATLAS_CACHE_DIR`, else `XDG_CACHE_HOME`, else `~/.cache`):
@@ -136,8 +153,8 @@ progress is written at most four times a second. The file is removed on exit,
 and `--status --json` prints it (or a `present:false` object).
 
 **Consumes (optional):** `--mesh` reads the contract-v1 status files of
-sibling nodes — ATLAS Terminal, ATEX, AT-Find, ATLAS Edit and ATLAS Monitor
-— from the same cache root. Dead pids, malformed JSON and wrong node ids fail
+sibling nodes — ATLAS Terminal, ATEX, AT-Find, Lyra (`atlas-edit`) and Orion
+(`atlas-monitor`) — from the same cache root. Dead pids, malformed JSON and wrong node ids fail
 closed; AT-Find is allowed to have no pid. Nothing is polled or spawned.
 
 **One-line hooks for other nodes:**

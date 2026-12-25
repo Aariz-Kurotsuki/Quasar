@@ -24,13 +24,24 @@
 #define TM_IN 5.0
 #define TM_INSET (TM_OUT + TM_IN)
 
+#define HOME_MAX_TARGETS 32
+
 typedef struct {
     DiskProgress prog;
     DiskNode *tree;
-    char root[1024];
+    char **roots;
+    size_t nroots;
+    bool multi_root;
     char err[512];
     unsigned long long elapsed_ms;
 } ScanJob;
+
+typedef struct {
+    char *label;
+    char *path;
+    GtkWidget *check;
+    bool standard;
+} HomeTarget;
 
 typedef struct {
     const char *id;
@@ -85,11 +96,22 @@ typedef struct {
     GtkWidget *logo;
     GtkWidget *title;      /* header subtitle: current folder name */
     GtkWidget *page_pill;
+    GtkWidget *content;    /* stack: home chooser or treemap result */
+    GtkWidget *home_page;
+    GtkWidget *result_page;
+    GtkWidget *home_logo;
+    GtkWidget *home_grid;
+    GtkWidget *home_check_all;
+    GtkWidget *home_analyze;
+    GtkWidget *home_other_btn;
+    GtkWidget *home_hint;
     GtkWidget *area;       /* treemap */
     GtkWidget *top_area;   /* largest items panel */
     GtkWidget *volume_area;
     GtkWidget *status;
+    GtkWidget *hint;
     GtkWidget *spinner_bar;
+    GtkWidget *home_btn;
     GtkWidget *back_btn;
     GtkWidget *up_btn;
     GtkWidget *mode_btn;
@@ -106,6 +128,13 @@ typedef struct {
     GtkCssProvider *css;
 
     char root_path[1024];
+    char **roots;          /* last analyzed locations */
+    size_t nroots;
+    bool multi_root;
+    bool on_home;
+    HomeTarget home_targets[HOME_MAX_TARGETS];
+    int n_home_targets;
+    bool home_suppress;
     DiskNode *tree;
     const DiskNode *current;
     const DiskNode **history;
@@ -173,6 +202,7 @@ static void refresh_view(App *app);
 static void set_hover(App *app, const DiskNode *node, int source);
 static void apply_theme_css(App *app);
 static void mode_toggled(GtkToggleButton *btn, gpointer data);
+static void show_home(App *app);
 
 static unsigned long long now_ms(void) {
     return (unsigned long long)(g_get_monotonic_time() / 1000);
@@ -667,10 +697,33 @@ static void apply_theme_css(App *app) {
         "tooltip label { color: %s; }\n",
         pop_bg, t->text, t->border, t->text, accent_soft, t->accent, pop_bg,
         t->text, t->border, t->text);
-    (void)text_on_accent;
+    g_string_append_printf(s,
+        ".disk-home { background-color: %s; }\n"
+        ".disk-home-card { background-color: %s; border: 1px solid %s;"
+        " border-radius: 16px; padding: 24px 26px; }\n"
+        ".disk-home-title { font-size: 17pt; font-weight: 800; color: %s; }\n"
+        ".disk-home-sub { font-size: 9.5pt; color: %s; }\n"
+        ".disk-home-section { font-size: 7.5pt; font-weight: 700; color: %s; }\n"
+        ".disk-home-counter { font-size: 8.5pt; color: %s; }\n"
+        ".disk-home checkbutton { color: %s; padding: 6px 8px;"
+        " border-radius: 8px; }\n"
+        ".disk-home checkbutton:hover { background-color: %s; }\n"
+        ".disk-home checkbutton check { background-color: %s;"
+        " border: 1px solid %s; color: %s; }\n"
+        ".disk-home checkbutton check:checked { background-color: %s;"
+        " border-color: %s; }\n"
+        "button.disk-primary { background-image: none; background-color: %s;"
+        " color: %s; border: 1px solid %s; border-radius: 10px;"
+        " box-shadow: none; padding: 9px 24px; min-height: 0;"
+        " font-weight: 800; font-size: 10pt; }\n"
+        "button.disk-primary:hover { background-color: %s;"
+        " border-color: %s; }\n"
+        "button.disk-primary:disabled { opacity: 0.4; }\n",
+        t->bg, t->card, t->border, t->text, t->dim, t->dim, t->dim, t->text,
+        card_hover, t->panel, t->border, t->accent, accent_soft, t->accent,
+        t->accent, text_on_accent, t->accent, t->accent2, t->accent2);
     (void)text_soft;
     (void)bg_faint;
-    (void)card_hover;
 
     if (!app->css) {
         app->css = gtk_css_provider_new();
@@ -697,7 +750,7 @@ static gboolean draw_logo_cb(GtkWidget *w, cairo_t *cr, gpointer data) {
     rounded_rect(cr, x, y, s, s, s * 0.30);
     set_color(cr, t->accent, 1.0);
     cairo_fill(cr);
-    /* Mini treemap cut-out, the ATLAS Disk mark. */
+    /* Mini treemap cut-out, the Quasar mark. */
     set_color(cr, t->bg, 1.0);
     rounded_rect(cr, x + s * 0.16, y + s * 0.16, s * 0.30, s * 0.42,
                  s * 0.06);
@@ -789,6 +842,36 @@ static void update_status_label(App *app) {
     gtk_label_set_text(GTK_LABEL(app->status), "No data");
 }
 
+/* Filesystem path for a node. A multi-location scan has a synthetic root
+ * with no single path; its top-level children are named by their real root
+ * path, so descendants are resolved beneath that. Caller frees. */
+static char *node_fs_path(App *app, const DiskNode *node) {
+    if (!node) return NULL;
+    if (!app->multi_root || !app->tree) return disk_node_path(node);
+    if (node == app->tree) return NULL;
+    const DiskNode *top = node;
+    while (top->parent && top->parent != app->tree) top = top->parent;
+    if (!top->parent) return disk_node_path(node);
+    GString *s = g_string_new(top->name ? top->name : "");
+    const DiskNode *chain[256];
+    size_t n = 0;
+    for (const DiskNode *p = node; p && p != top && n < 256; p = p->parent)
+        chain[n++] = p;
+    for (size_t i = n; i > 0; i--) {
+        const char *nm = chain[i - 1]->name;
+        if (s->len > 0 && s->str[s->len - 1] != '/') g_string_append_c(s, '/');
+        g_string_append(s, nm ? nm : "?");
+    }
+    return g_string_free(s, FALSE);
+}
+
+static const char *node_short_name(const DiskNode *node) {
+    if (!node || !node->name) return "?";
+    const char *slash = strrchr(node->name, '/');
+    if (slash && slash[1]) return slash + 1;
+    return node->name;
+}
+
 static void set_hover(App *app, const DiskNode *node, int source) {
     if (node == app->hover && (node == NULL || source == app->hover_source))
         return;
@@ -798,13 +881,15 @@ static void set_hover(App *app, const DiskNode *node, int source) {
     app->hover_path = NULL;
     if (node) {
         if (node->kind == DISK_NODE_OTHER && node->parent) {
-            char *pp = disk_node_path(node->parent);
+            char *pp = node_fs_path(app, node->parent);
             app->hover_path = pp
                 ? g_strdup_printf("%s (small files grouped)", pp)
-                : NULL;
+                : g_strdup("Small files grouped");
             free(pp);
         } else {
-            app->hover_path = disk_node_path(node);
+            app->hover_path = node_fs_path(app, node);
+            if (!app->hover_path && node == app->tree)
+                app->hover_path = g_strdup("Selected locations (combined scan)");
         }
     }
     if (app->hover_id) {
@@ -867,12 +952,22 @@ static void go_up(App *app) {
 }
 
 static void update_title(App *app) {
+    if (app->on_home) return;
     char *name = NULL;
-    if (app->current && app->current->parent)
+    if (app->multi_root && app->tree) {
+        if (!app->current || app->current == app->tree)
+            name = g_strdup(app->tree->name ? app->tree->name
+                                            : "Selected locations");
+        else if (app->current->parent == app->tree)
+            name = g_strdup(node_short_name(app->current));
+        else
+            name = g_strdup(app->current->name ? app->current->name : "?");
+    } else if (app->current && app->current->parent) {
         name = g_strdup(app->current->name ? app->current->name : "?");
-    else
+    } else {
         name = g_path_get_basename(app->root_path);
-    char *title = g_strdup_printf("ATLAS Disk — %s", name);
+    }
+    char *title = g_strdup_printf("Quasar — %s", name);
     gtk_window_set_title(GTK_WINDOW(app->window), title);
     gtk_label_set_text(GTK_LABEL(app->title), name);
     g_free(title);
@@ -955,18 +1050,28 @@ static void rebuild_breadcrumbs(App *app) {
         app->crumb_nodes[--i] = p;
     app->ncrumb_nodes = n;
 
-    char *rootname = g_path_get_basename(app->root_path);
+    char *rootname =
+        app->multi_root
+            ? g_strdup(app->tree && app->tree->name ? app->tree->name
+                                                    : "Selected locations")
+            : g_path_get_basename(app->root_path);
     for (size_t k = 0; k < n; k++) {
         const DiskNode *node = app->crumb_nodes[k];
         const char *label;
+        char *short_child = NULL;
         if (k == 0)
             label = rootname && rootname[0] ? rootname : app->root_path;
-        else
+        else if (app->multi_root && node->parent == app->tree) {
+            short_child = g_strdup(node_short_name(node));
+            label = short_child;
+        } else
             label = node->name ? node->name : "?";
         GtkWidget *b = gtk_button_new_with_label(label);
+        g_free(short_child);
         add_class(b, "disk-crumb");
         if (k + 1 == n) add_class(b, "active");
-        char *tip = disk_node_path(node);
+        char *tip = node_fs_path(app, node);
+        if (!tip && node->name) tip = g_strdup(node->name);
         if (tip) {
             gtk_widget_set_tooltip_text(b, tip);
             free(tip);
@@ -1045,13 +1150,39 @@ static void reset_view_tree(App *app, DiskNode *tree) {
     refresh_view(app);
 }
 
+static void free_paths(char **paths, size_t n) {
+    if (!paths) return;
+    for (size_t i = 0; i < n; i++) g_free(paths[i]);
+    g_free(paths);
+}
+
+static char **dup_paths(const char *const *paths, size_t n) {
+    if (!paths || n == 0) return NULL;
+    char **out = g_new0(char *, n);
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = g_strdup(paths[i]);
+        if (!out[i]) {
+            free_paths(out, i);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+static void free_job(ScanJob *job) {
+    if (!job) return;
+    disk_node_free(job->tree);
+    free_paths(job->roots, job->nroots);
+    disk_progress_destroy(&job->prog);
+    free(job);
+}
+
 static gboolean scan_done_idle(gpointer data) {
     ScanJob *job = data;
     App *app = &g_app;
     if (app->destroyed || app->job != job) {
-        disk_node_free(job->tree);
-        disk_progress_destroy(&job->prog);
-        free(job);
+        free_job(job);
         return G_SOURCE_REMOVE;
     }
     app->job = NULL;
@@ -1067,26 +1198,82 @@ static gboolean scan_done_idle(gpointer data) {
         show_error(app, msg);
         g_free(msg);
         app->elapsed_ms = job->elapsed_ms;
-        free(job);
-        refresh_view(app);
+        app->multi_root = false;
+        free_job(job);
+        if (!app->tree) show_home(app);
+        else refresh_view(app);
         return G_SOURCE_REMOVE;
     }
     app->elapsed_ms = job->elapsed_ms;
+    app->multi_root = job->multi_root;
     reset_view_tree(app, job->tree);
     job->tree = NULL;
     write_status(app, "idle", app->tree->files, app->tree->dirs,
                  app->tree->disk, app->tree->size, app->tree->errors,
                  app->elapsed_ms);
     app->last_status_write = g_get_monotonic_time();
-    disk_progress_destroy(&job->prog);
-    free(job);
+    free_job(job);
     return G_SOURCE_REMOVE;
 }
 
 static void *scan_thread(void *arg) {
     ScanJob *job = arg;
     unsigned long long start = now_ms();
-    job->tree = disk_scan(job->root, &job->prog, job->err, sizeof job->err);
+    if (job->nroots <= 1) {
+        job->tree = disk_scan(job->nroots == 1 ? job->roots[0] : "",
+                              &job->prog, job->err, sizeof job->err);
+    } else {
+        char first_err[512] = "";
+        size_t ok_count = 0;
+        DiskNode *synth = disk_node_new("Selected locations", DISK_NODE_DIR);
+        if (!synth) {
+            snprintf(job->err, sizeof job->err, "out of memory");
+        } else {
+            for (size_t i = 0; i < job->nroots && synth; i++) {
+                if (job->prog.cancel) break;
+                char err[512] = "";
+                DiskNode *t = disk_scan(job->roots[i], &job->prog, err,
+                                        sizeof err);
+                if (!t) {
+                    if (!first_err[0] && err[0])
+                        snprintf(first_err, sizeof first_err, "%s", err);
+                    if (job->prog.cancel) break;
+                    DiskNode *stub =
+                        disk_node_new(job->roots[i], DISK_NODE_DIR);
+                    if (stub) {
+                        stub->dirs = 1;
+                        stub->errors = 1;
+                        if (!disk_node_add_child(synth, stub))
+                            disk_node_free(stub);
+                    }
+                    continue;
+                }
+                ok_count++;
+                if (!disk_node_add_child(synth, t)) {
+                    disk_node_free(t);
+                    disk_node_free(synth);
+                    synth = NULL;
+                    snprintf(job->err, sizeof job->err, "out of memory");
+                    break;
+                }
+            }
+            if (synth) {
+                if (job->prog.cancel) {
+                    disk_node_free(synth);
+                    synth = NULL;
+                    snprintf(job->err, sizeof job->err, "scan cancelled");
+                } else if (ok_count == 0) {
+                    disk_node_free(synth);
+                    synth = NULL;
+                    snprintf(job->err, sizeof job->err, "%s",
+                             first_err[0] ? first_err : "scan failed");
+                } else {
+                    disk_node_sort(synth);
+                    job->tree = synth;
+                }
+            }
+        }
+    }
     job->elapsed_ms = now_ms() - start;
     g_idle_add(scan_done_idle, job);
     return NULL;
@@ -1122,7 +1309,25 @@ static gboolean tick_cb(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
-static void start_scan(App *app, const char *path) {
+static void show_result_chrome(App *app) {
+    app->on_home = false;
+    if (app->content && app->result_page)
+        gtk_stack_set_visible_child(GTK_STACK(app->content), app->result_page);
+    if (app->back_btn) gtk_widget_set_visible(app->back_btn, TRUE);
+    if (app->up_btn) gtk_widget_set_visible(app->up_btn, TRUE);
+    if (app->home_btn) gtk_widget_set_visible(app->home_btn, TRUE);
+    if (app->mode_btn) gtk_widget_set_visible(app->mode_btn, TRUE);
+    if (app->rescan_btn) gtk_widget_set_visible(app->rescan_btn, TRUE);
+    if (app->term_btn) gtk_widget_set_visible(app->term_btn, TRUE);
+    if (app->page_pill)
+        gtk_label_set_text(GTK_LABEL(app->page_pill), "TREEMAP");
+    if (app->hint)
+        gtk_label_set_text(GTK_LABEL(app->hint),
+                           "F9 panel · F5 rescan · H home · Ctrl+T terminal");
+}
+
+static void start_scan_paths(App *app, const char *const *paths, size_t n) {
+    if (!app || !paths || n == 0) return;
     if (app->job) {
         disk_progress_cancel(&app->job->prog);
         app->job = NULL; /* old job frees itself in scan_done_idle */
@@ -1131,10 +1336,27 @@ static void start_scan(App *app, const char *path) {
         g_source_remove(app->tick_id);
         app->tick_id = 0;
     }
-    g_strlcpy(app->root_path, path, sizeof app->root_path);
     ScanJob *job = calloc(1, sizeof *job);
     if (!job) return;
-    g_strlcpy(job->root, path, sizeof job->root);
+    job->roots = dup_paths(paths, n);
+    if (!job->roots) {
+        free(job);
+        return;
+    }
+    job->nroots = n;
+    job->multi_root = n > 1;
+    /* paths may alias app->roots (e.g. F5 rescan), so copy the first path
+     * before replacing and freeing the stored roots. */
+    char first_path[sizeof app->root_path];
+    g_strlcpy(first_path, paths[0], sizeof first_path);
+    char **app_roots = dup_paths(paths, n);
+    if (app_roots) {
+        free_paths(app->roots, app->nroots);
+        app->roots = app_roots;
+        app->nroots = n;
+    }
+    g_strlcpy(app->root_path, first_path, sizeof app->root_path);
+    app->multi_root = job->multi_root;
     disk_progress_init(&job->prog);
     app->job = job;
     app->scan_started = g_get_monotonic_time();
@@ -1143,7 +1365,9 @@ static void start_scan(App *app, const char *path) {
     set_hover(app, NULL, 0);
     app->hover_top = -1;
     app->selected = NULL;
-    disk_fs_info(path, &app->fs);
+    disk_fs_info(first_path, &app->fs);
+    show_result_chrome(app);
+    gtk_label_set_text(GTK_LABEL(app->title), "Scanning…");
     gtk_widget_set_visible(app->spinner_bar, TRUE);
     gtk_label_set_text(GTK_LABEL(app->status), "Scanning…");
     gtk_widget_set_sensitive(app->back_btn, FALSE);
@@ -1156,8 +1380,7 @@ static void start_scan(App *app, const char *path) {
     pthread_t th;
     if (pthread_create(&th, NULL, scan_thread, job) != 0) {
         app->job = NULL;
-        disk_progress_destroy(&job->prog);
-        free(job);
+        free_job(job);
         gtk_label_set_text(GTK_LABEL(app->status),
                            "Could not start scan thread");
         gtk_widget_set_visible(app->spinner_bar, FALSE);
@@ -1166,6 +1389,12 @@ static void start_scan(App *app, const char *path) {
     pthread_detach(th);
     app->tick_id = g_timeout_add(100, tick_cb, NULL);
     tick_cb(NULL);
+}
+
+static void start_scan(App *app, const char *path) {
+    if (!path || !path[0]) return;
+    const char *p = path;
+    start_scan_paths(app, &p, 1);
 }
 
 /* ---------- cursors ---------- */
@@ -2041,18 +2270,24 @@ static void show_error(App *app, const char *msg) {
     GtkWidget *dlg = gtk_message_dialog_new(
         GTK_WINDOW(app->window), GTK_DIALOG_DESTROY_WITH_PARENT,
         GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", msg);
-    gtk_window_set_title(GTK_WINDOW(dlg), "ATLAS Disk");
+    gtk_window_set_title(GTK_WINDOW(dlg), "Quasar");
     g_signal_connect(dlg, "response", G_CALLBACK(gtk_widget_destroy), NULL);
     gtk_widget_show_all(dlg);
 }
 
 static void open_terminal_view(App *app) {
     if (!app->current) return;
+    if (app->current == app->tree && app->multi_root) {
+        show_error(app,
+                   "The combined scan has no single folder.\n"
+                   "Zoom into a location first to open it in ATLAS Terminal.");
+        return;
+    }
     if (app->current->kind != DISK_NODE_DIR) {
         show_error(app, "Select a folder to open in ATLAS Terminal.");
         return;
     }
-    char *path = disk_node_path(app->current);
+    char *path = node_fs_path(app, app->current);
     if (!path || !path[0]) {
         free(path);
         show_error(app, "Could not resolve the current folder path.");
@@ -2063,7 +2298,7 @@ static void open_terminal_view(App *app) {
         free(path);
         show_error(app,
                    "atlas-terminal was not found in PATH.\n"
-                   "Install ATLAS Terminal to open folders from ATLAS Disk.");
+                   "Install ATLAS Terminal to open folders from Quasar.");
         return;
     }
     GError *err = NULL;
@@ -2207,7 +2442,315 @@ static void prefs_clicked(GtkButton *btn, gpointer data) {
     gtk_popover_popup(GTK_POPOVER(pop));
 }
 
+/* ---------- home: choose locations to scan ---------- */
+
+static char *home_display_path(const char *path) {
+    if (!path) return g_strdup("");
+    const char *home = g_getenv("HOME");
+    if (!home || !home[0]) home = g_get_home_dir();
+    if (home && home[0] && strncmp(path, home, strlen(home)) == 0) {
+        const char *rest = path + strlen(home);
+        if (*rest == '\0') return g_strdup("~");
+        if (*rest == '/') return g_strconcat("~", rest, NULL);
+    }
+    return g_strdup(path);
+}
+
+static void home_update_controls(App *app) {
+    int checked = 0;
+    for (int i = 0; i < app->n_home_targets; i++) {
+        HomeTarget *t = &app->home_targets[i];
+        if (t->check &&
+            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(t->check)))
+            checked++;
+    }
+    bool all = app->n_home_targets > 0 && checked == app->n_home_targets;
+    if (app->home_check_all) {
+        app->home_suppress = true;
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->home_check_all),
+                                     all);
+        gtk_toggle_button_set_inconsistent(GTK_TOGGLE_BUTTON(app->home_check_all),
+                                           checked > 0 && !all);
+        app->home_suppress = false;
+    }
+    if (app->home_analyze)
+        gtk_widget_set_sensitive(app->home_analyze, checked > 0);
+    if (app->home_hint) {
+        char buf[96];
+        if (checked == 0)
+            snprintf(buf, sizeof buf, "No locations selected");
+        else if (checked == 1)
+            snprintf(buf, sizeof buf, "1 location selected");
+        else
+            snprintf(buf, sizeof buf, "%d locations selected", checked);
+        gtk_label_set_text(GTK_LABEL(app->home_hint), buf);
+    }
+}
+
+static void home_target_toggled(GtkToggleButton *btn, gpointer data) {
+    (void)btn;
+    App *app = data;
+    if (app->home_suppress) return;
+    home_update_controls(app);
+}
+
+static void home_check_all_toggled(GtkToggleButton *btn, gpointer data) {
+    App *app = data;
+    if (app->home_suppress) return;
+    bool on = gtk_toggle_button_get_active(btn);
+    app->home_suppress = true;
+    for (int i = 0; i < app->n_home_targets; i++) {
+        HomeTarget *t = &app->home_targets[i];
+        if (t->check)
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(t->check), on);
+    }
+    app->home_suppress = false;
+    home_update_controls(app);
+}
+
+static void home_add_target_row(App *app, const char *label, const char *path,
+                                bool checked, bool standard) {
+    if (!app->home_grid || !label || !path || !path[0] ||
+        app->n_home_targets >= HOME_MAX_TARGETS)
+        return;
+    GtkWidget *cb = gtk_check_button_new_with_label(label);
+    gtk_widget_set_hexpand(cb, TRUE);
+    gtk_widget_set_tooltip_text(cb, path);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cb), checked);
+    int idx = app->n_home_targets;
+    HomeTarget *t = &app->home_targets[idx];
+    t->label = g_strdup(label);
+    t->path = g_strdup(path);
+    t->check = cb;
+    t->standard = standard;
+    g_signal_connect(cb, "toggled", G_CALLBACK(home_target_toggled), app);
+    gtk_grid_attach(GTK_GRID(app->home_grid), cb, idx % 2, idx / 2, 1, 1);
+    app->n_home_targets++;
+    if (app->window && gtk_widget_get_visible(app->window))
+        gtk_widget_show_all(cb);
+}
+
+static void home_populate_targets(App *app) {
+    const char *home = g_getenv("HOME");
+    if (!home || !home[0]) home = g_get_home_dir();
+    if (home && home[0] && g_file_test(home, G_FILE_TEST_IS_DIR)) {
+        home_add_target_row(app, "Home", home, TRUE, TRUE);
+        static const char *subs[] = {"Desktop",  "Documents", "Downloads",
+                                     "Pictures", "Music",     "Videos",
+                                     "Projects"};
+        for (size_t i = 0; i < sizeof subs / sizeof subs[0]; i++) {
+            char *p = g_build_filename(home, subs[i], NULL);
+            if (p && g_file_test(p, G_FILE_TEST_IS_DIR))
+                home_add_target_row(app, subs[i], p, FALSE, TRUE);
+            g_free(p);
+        }
+    }
+    if (g_file_test("/", G_FILE_TEST_IS_DIR))
+        home_add_target_row(app, "Root (/)", "/", FALSE, TRUE);
+    if (app->n_home_targets == 0)
+        home_add_target_row(app, "Current folder", ".", TRUE, TRUE);
+}
+
+static void home_start_analyze(App *app) {
+    const char *paths[HOME_MAX_TARGETS];
+    size_t n = 0;
+    for (int i = 0; i < app->n_home_targets; i++) {
+        HomeTarget *t = &app->home_targets[i];
+        if (t->check &&
+            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(t->check)) &&
+            t->path)
+            paths[n++] = t->path;
+    }
+    if (n == 0) return;
+    start_scan_paths(app, paths, n);
+}
+
+static void home_analyze_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    home_start_analyze(data);
+}
+
+static void home_add_other_path(App *app, const char *path) {
+    char *canon = g_canonicalize_filename(path, NULL);
+    if (!canon) return;
+    if (!g_file_test(canon, G_FILE_TEST_IS_DIR)) {
+        show_error(app, "That folder could not be found.");
+        g_free(canon);
+        return;
+    }
+    for (int i = 0; i < app->n_home_targets; i++) {
+        HomeTarget *t = &app->home_targets[i];
+        if (t->path && strcmp(t->path, canon) == 0) {
+            if (t->check)
+                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(t->check),
+                                             TRUE);
+            g_free(canon);
+            home_update_controls(app);
+            return;
+        }
+    }
+    char *disp = home_display_path(canon);
+    char *label = NULL;
+    if (disp && strlen(disp) > 34) {
+        const char *base = strrchr(canon, '/');
+        base = (base && base[1]) ? base + 1 : canon;
+        label = g_strdup_printf("Other: %s", base);
+    } else {
+        label = g_strdup_printf("Other: %s", disp ? disp : canon);
+    }
+    home_add_target_row(app, label, canon, TRUE, FALSE);
+    g_free(label);
+    g_free(disp);
+    g_free(canon);
+    home_update_controls(app);
+}
+
+static void home_other_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    App *app = data;
+    GtkWidget *d = gtk_file_chooser_dialog_new(
+        "Add Folder", GTK_WINDOW(app->window),
+        GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Add", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_window_set_modal(GTK_WINDOW(d), TRUE);
+    char *chosen = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_ACCEPT)
+        chosen = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));
+    gtk_widget_destroy(d);
+    if (chosen) {
+        home_add_other_path(app, chosen);
+        g_free(chosen);
+    }
+}
+
+static GtkWidget *build_home_page(App *app) {
+    GtkWidget *home = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    add_class(home, "disk-home");
+    GtkWidget *center = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_halign(center, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(center, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(center, TRUE);
+    gtk_widget_set_vexpand(center, TRUE);
+    gtk_box_pack_start(GTK_BOX(home), center, TRUE, TRUE, 0);
+
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    add_class(card, "disk-home-card");
+    gtk_widget_set_size_request(card, 620, -1);
+    gtk_box_pack_start(GTK_BOX(center), card, FALSE, FALSE, 0);
+
+    GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    app->home_logo = gtk_drawing_area_new();
+    gtk_widget_set_size_request(app->home_logo, 42, 42);
+    gtk_widget_set_valign(app->home_logo, GTK_ALIGN_CENTER);
+    g_signal_connect(app->home_logo, "draw", G_CALLBACK(draw_logo_cb), app);
+    gtk_box_pack_start(GTK_BOX(head), app->home_logo, FALSE, FALSE, 0);
+    GtkWidget *htext = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    GtkWidget *htitle = gtk_label_new("What would you like to check?");
+    gtk_label_set_xalign(GTK_LABEL(htitle), 0.0f);
+    add_class(htitle, "disk-home-title");
+    GtkWidget *hsub = gtk_label_new(
+        "Pick folders or whole locations. Quasar scans only what you tick "
+        "and combines the results into one treemap.");
+    gtk_label_set_line_wrap(GTK_LABEL(hsub), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(hsub), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(hsub), 54);
+    gtk_label_set_xalign(GTK_LABEL(hsub), 0.0f);
+    add_class(hsub, "disk-home-sub");
+    gtk_box_pack_start(GTK_BOX(htext), htitle, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(htext), hsub, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(head), htext, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(card), head, FALSE, FALSE, 0);
+
+    GtkWidget *secrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *sec = gtk_label_new("LOCATIONS");
+    gtk_label_set_xalign(GTK_LABEL(sec), 0.0f);
+    add_class(sec, "disk-home-section");
+    app->home_check_all = gtk_check_button_new_with_label("Check all");
+    gtk_widget_set_tooltip_text(app->home_check_all,
+                                "Tick or untick every location");
+    g_signal_connect(app->home_check_all, "toggled",
+                     G_CALLBACK(home_check_all_toggled), app);
+    gtk_box_pack_start(GTK_BOX(secrow), sec, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(secrow), app->home_check_all, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), secrow, FALSE, FALSE, 0);
+
+    app->home_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(app->home_grid), 4);
+    gtk_grid_set_column_spacing(GTK_GRID(app->home_grid), 20);
+    gtk_grid_set_column_homogeneous(GTK_GRID(app->home_grid), TRUE);
+    gtk_box_pack_start(GTK_BOX(card), app->home_grid, FALSE, FALSE, 0);
+    home_populate_targets(app);
+
+    GtkWidget *foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    app->home_other_btn = gtk_button_new_with_label("Other folder…");
+    add_class(app->home_other_btn, "disk-btn");
+    gtk_widget_set_tooltip_text(app->home_other_btn,
+                                "Choose any folder to add to the list");
+    g_signal_connect(app->home_other_btn, "clicked",
+                     G_CALLBACK(home_other_clicked), app);
+    app->home_hint = gtk_label_new("");
+    add_class(app->home_hint, "disk-home-counter");
+    gtk_label_set_xalign(GTK_LABEL(app->home_hint), 0.0f);
+    gtk_widget_set_hexpand(app->home_hint, TRUE);
+    app->home_analyze = gtk_button_new_with_label("Analyze");
+    add_class(app->home_analyze, "disk-primary");
+    gtk_widget_set_tooltip_text(app->home_analyze,
+                                "Scan the selected locations (Enter)");
+    g_signal_connect(app->home_analyze, "clicked",
+                     G_CALLBACK(home_analyze_clicked), app);
+    gtk_box_pack_start(GTK_BOX(foot), app->home_other_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(foot), app->home_hint, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(foot), app->home_analyze, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), foot, FALSE, FALSE, 0);
+
+    home_update_controls(app);
+    return home;
+}
+
+static void show_home(App *app) {
+    if (!app) return;
+    if (app->job) {
+        disk_progress_cancel(&app->job->prog);
+        app->job = NULL;
+    }
+    if (app->tick_id) {
+        g_source_remove(app->tick_id);
+        app->tick_id = 0;
+    }
+    app->on_home = true;
+    set_hover(app, NULL, 0);
+    app->selected = NULL;
+    app->hover_top = -1;
+    if (app->content && app->home_page)
+        gtk_stack_set_visible_child(GTK_STACK(app->content), app->home_page);
+    if (app->spinner_bar) gtk_widget_set_visible(app->spinner_bar, FALSE);
+    if (app->back_btn) gtk_widget_set_visible(app->back_btn, FALSE);
+    if (app->up_btn) gtk_widget_set_visible(app->up_btn, FALSE);
+    if (app->home_btn) gtk_widget_set_visible(app->home_btn, FALSE);
+    if (app->mode_btn) gtk_widget_set_visible(app->mode_btn, FALSE);
+    if (app->rescan_btn) gtk_widget_set_visible(app->rescan_btn, FALSE);
+    if (app->term_btn) gtk_widget_set_visible(app->term_btn, FALSE);
+    if (app->page_pill) gtk_label_set_text(GTK_LABEL(app->page_pill), "HOME");
+    if (app->title)
+        gtk_label_set_text(GTK_LABEL(app->title), "Choose locations");
+    if (app->window)
+        gtk_window_set_title(GTK_WINDOW(app->window), "Quasar — Home");
+    if (app->status)
+        gtk_label_set_text(GTK_LABEL(app->status),
+                           "Choose locations to scan, then press Analyze.");
+    if (app->hint)
+        gtk_label_set_text(GTK_LABEL(app->hint),
+                           "Space toggles · Enter analyzes · Check all scans everything");
+    home_update_controls(app);
+}
+
 /* ---------- header callbacks and keys ---------- */
+
+static void home_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    App *app = data;
+    if (!app->on_home) show_home(app);
+}
 
 static void back_clicked(GtkButton *btn, gpointer data) {
     (void)btn;
@@ -2221,10 +2764,17 @@ static void up_clicked(GtkButton *btn, gpointer data) {
     if (!app->job) go_up(app);
 }
 
+static void rescan_current(App *app) {
+    if (app->nroots > 0 && app->roots)
+        start_scan_paths(app, (const char *const *)app->roots, app->nroots);
+    else if (app->root_path[0])
+        start_scan(app, app->root_path);
+}
+
 static void rescan_clicked(GtkButton *btn, gpointer data) {
     (void)btn;
     App *app = data;
-    start_scan(app, app->root_path);
+    rescan_current(app);
 }
 
 static void terminal_clicked(GtkButton *btn, gpointer data) {
@@ -2254,7 +2804,18 @@ static gboolean key_cb(GtkWidget *widget, GdkEventKey *ev, gpointer data) {
             return TRUE;
         }
         if (ev->keyval == GDK_KEY_t || ev->keyval == GDK_KEY_T) {
-            if (!app->job) open_terminal_view(app);
+            if (!app->job && !app->on_home) open_terminal_view(app);
+            return TRUE;
+        }
+        if (ev->keyval == GDK_KEY_h || ev->keyval == GDK_KEY_H) {
+            if (!app->on_home) show_home(app);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (app->on_home) {
+        if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
+            home_start_analyze(app);
             return TRUE;
         }
         return FALSE;
@@ -2277,9 +2838,13 @@ static gboolean key_cb(GtkWidget *widget, GdkEventKey *ev, gpointer data) {
             set_view(app, app->tree);
         }
         return TRUE;
+    case GDK_KEY_h:
+    case GDK_KEY_H:
+        show_home(app);
+        return TRUE;
     case GDK_KEY_F5:
     case GDK_KEY_r:
-        start_scan(app, app->root_path);
+        rescan_current(app);
         return TRUE;
     case GDK_KEY_F9:
         set_panel_visible(app, !app->show_panel, true);
@@ -2322,6 +2887,17 @@ static void on_destroy(GtkWidget *widget, gpointer data) {
     invalidate_layout(app);
     disk_node_free(app->tree);
     app->tree = NULL;
+    free_paths(app->roots, app->nroots);
+    app->roots = NULL;
+    app->nroots = 0;
+    for (int i = 0; i < app->n_home_targets; i++) {
+        g_free(app->home_targets[i].label);
+        g_free(app->home_targets[i].path);
+        app->home_targets[i].label = NULL;
+        app->home_targets[i].path = NULL;
+        app->home_targets[i].check = NULL;
+    }
+    app->n_home_targets = 0;
     free(app->history);
     app->history = NULL;
     free(app->crumb_nodes);
@@ -2345,7 +2921,7 @@ static void on_destroy(GtkWidget *widget, gpointer data) {
 }
 
 int disk_ui_run(const char *path) {
-    if (!path || !path[0]) path = ".";
+    if (path && !path[0]) path = NULL;
     if (!gtk_init_check(NULL, NULL)) {
         fprintf(stderr, "atlas-disk: could not open display\n");
         return 1;
@@ -2356,7 +2932,7 @@ int disk_ui_run(const char *path) {
     app->hover_top = -1;
     app->show_panel = true;
     app->theme_idx = 0;
-    g_strlcpy(app->root_path, path, sizeof app->root_path);
+    if (path) g_strlcpy(app->root_path, path, sizeof app->root_path);
     load_config(app);
     app->theme = theme_at(app->theme_idx);
     app->icon_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
@@ -2364,7 +2940,7 @@ int disk_ui_run(const char *path) {
 
     app->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_default_size(GTK_WINDOW(app->window), 1200, 780);
-    gtk_window_set_title(GTK_WINDOW(app->window), "ATLAS Disk");
+    gtk_window_set_title(GTK_WINDOW(app->window), "Quasar");
     gtk_window_set_icon_name(GTK_WINDOW(app->window), "atlas-disk");
     add_class(app->window, "disk-window");
     g_signal_connect(app->window, "destroy", G_CALLBACK(on_destroy), app);
@@ -2374,6 +2950,15 @@ int disk_ui_run(const char *path) {
     gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), TRUE);
     add_class(header, "disk-header");
     app->header = header;
+
+    app->home_btn = gtk_button_new_from_icon_name("go-home-symbolic",
+                                                  GTK_ICON_SIZE_BUTTON);
+    add_class(app->home_btn, "disk-icon");
+    gtk_widget_set_valign(app->home_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(app->home_btn,
+                                "Choose locations to scan (H)");
+    g_signal_connect(app->home_btn, "clicked", G_CALLBACK(home_clicked), app);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), app->home_btn);
 
     app->back_btn = gtk_button_new_from_icon_name("go-previous-symbolic",
                                                   GTK_ICON_SIZE_BUTTON);
@@ -2400,7 +2985,7 @@ int disk_ui_run(const char *path) {
     gtk_box_pack_start(GTK_BOX(brand), app->logo, FALSE, FALSE, 0);
     GtkWidget *btext = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_valign(btext, GTK_ALIGN_CENTER);
-    GtkWidget *blabel = gtk_label_new("ATLAS Disk");
+    GtkWidget *blabel = gtk_label_new("Quasar");
     gtk_label_set_xalign(GTK_LABEL(blabel), 0.0f);
     add_class(blabel, "disk-brand");
     app->title = gtk_label_new("");
@@ -2458,6 +3043,7 @@ int disk_ui_run(const char *path) {
     gtk_window_set_titlebar(GTK_WINDOW(app->window), header);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    app->result_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *topwrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     add_class(topwrap, "disk-hud");
 
@@ -2509,7 +3095,7 @@ int disk_ui_run(const char *path) {
                      app);
     gtk_box_pack_end(GTK_BOX(hud), app->volume_area, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(topwrap), hud, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(vbox), topwrap, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app->result_page), topwrap, FALSE, FALSE, 0);
 
     GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_set_margin_start(body, 10);
@@ -2548,7 +3134,18 @@ int disk_ui_run(const char *path) {
     g_signal_connect(app->top_area, "button-press-event",
                      G_CALLBACK(top_press_cb), app);
     gtk_box_pack_start(GTK_BOX(body), app->top_area, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(vbox), body, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(app->result_page), body, TRUE, TRUE, 0);
+
+    app->content = gtk_stack_new();
+    gtk_stack_set_transition_type(GTK_STACK(app->content),
+                                  GTK_STACK_TRANSITION_TYPE_NONE);
+    gtk_stack_set_homogeneous(GTK_STACK(app->content), FALSE);
+    gtk_widget_set_vexpand(app->content, TRUE);
+    gtk_widget_set_hexpand(app->content, TRUE);
+    app->home_page = build_home_page(app);
+    gtk_stack_add_named(GTK_STACK(app->content), app->result_page, "result");
+    gtk_stack_add_named(GTK_STACK(app->content), app->home_page, "home");
+    gtk_box_pack_start(GTK_BOX(vbox), app->content, TRUE, TRUE, 0);
 
     GtkWidget *bottom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     add_class(bottom, "disk-statusbar");
@@ -2564,8 +3161,9 @@ int disk_ui_run(const char *path) {
     gtk_widget_set_no_show_all(app->spinner_bar, TRUE);
     gtk_box_pack_end(GTK_BOX(bottom), app->spinner_bar, FALSE, FALSE, 0);
     GtkWidget *hint =
-        gtk_label_new("F9 panel · F5 rescan · Ctrl+T terminal");
+        gtk_label_new("F9 panel · F5 rescan · H home · Ctrl+T terminal");
     add_class(hint, "disk-hint");
+    app->hint = hint;
     gtk_box_pack_end(GTK_BOX(bottom), hint, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), bottom, FALSE, FALSE, 0);
 
@@ -2579,9 +3177,12 @@ int disk_ui_run(const char *path) {
     gtk_widget_set_visible(app->spinner_bar, FALSE);
     gtk_widget_set_sensitive(app->back_btn, FALSE);
     gtk_widget_set_sensitive(app->up_btn, FALSE);
-    gtk_widget_grab_focus(app->area);
-
-    start_scan(app, path);
+    if (path) {
+        start_scan(app, path);
+        gtk_widget_grab_focus(app->area);
+    } else {
+        show_home(app);
+    }
     gtk_main();
     return 0;
 }

@@ -767,13 +767,13 @@ static void test_mesh(const char *base) {
     char *summary = disk_mesh_summary(&mesh);
     check(summary && strstr(summary, "Terminal") != NULL &&
               strstr(summary, "AT-Find") != NULL &&
-              strstr(summary, "Monitor 12% CPU") != NULL,
+              strstr(summary, "Orion 12% CPU") != NULL,
           "mesh summary content");
     free(summary);
     char *details = disk_mesh_details(&mesh);
     check(details && strstr(details, "ATLAS Terminal") != NULL &&
               strstr(details, "AT-Find") != NULL &&
-              strstr(details, "ATLAS Monitor — 12.5% CPU, 31.8% memory, live") !=
+              strstr(details, "Orion — 12.5% CPU, 31.8% memory, live") !=
                   NULL,
           "mesh details content");
     free(details);
@@ -794,7 +794,7 @@ static void test_mesh(const char *base) {
     }
     check(strcmp(disk_mesh_node_id(DISK_MESH_MONITOR), "atlas-monitor") == 0,
           "mesh monitor node id");
-    check(strcmp(disk_mesh_node_label(DISK_MESH_MONITOR), "Monitor") == 0,
+    check(strcmp(disk_mesh_node_label(DISK_MESH_MONITOR), "Orion") == 0,
           "mesh monitor node label");
     /* Invalid or negative percentages decode as zero; paused is kept. */
     snprintf(body, sizeof body,
@@ -811,7 +811,7 @@ static void test_mesh(const char *base) {
               mesh.node[DISK_MESH_MONITOR].mem_pct == 0.0,
           "mesh monitor invalid percentages zero");
     summary = disk_mesh_summary(&mesh);
-    check(summary && strstr(summary, "Monitor paused") != NULL,
+    check(summary && strstr(summary, "Orion paused") != NULL,
           "mesh paused monitor summary");
     free(summary);
     char *mjson = disk_mesh_json(&mesh);

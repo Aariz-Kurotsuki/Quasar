@@ -1,6 +1,7 @@
-# ATLAS Disk architecture
+# Quasar architecture
 
-ATLAS Disk is split into a display-free C99 core under `src/core/` and an
+Quasar (binary and node id `atlas-disk`) is split into a display-free C99 core
+under `src/core/` and an
 optional GTK3/Cairo UI under `src/ui/`. The CLI in `src/main.c` links the core
 with either the GTK UI or a small stub when GTK3 is unavailable.
 
@@ -63,10 +64,18 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
 
 ## UI (`src/ui/disk_ui.c`)
 
-- **Shell** — a `GtkWindow` with a custom `GtkHeaderBar`: Back and Up icon
-  buttons, a Cairo treemap-style logo mark with "ATLAS Disk" and the current
-  folder name, a centred `TREEMAP` pill, and right-side icon buttons for
-  Settings, Terminal, Rescan and the Allocated/Apparent toggle. Below it sit a
+- **Home screen** — the `home` stack page offers checkboxes for existing
+  standard locations (Home, common folders under it, Root), a tri-state
+  **Check all** toggle, **Other folder…** (adds any chosen directory as a
+  target), a live selection count and **Analyze**. Checked paths are passed as
+  a multi-root scan; their results are combined under a synthetic **Selected
+  locations** root. With no path on the command line Quasar opens this page;
+  the header Home button, `H` or `Ctrl+H` returns to it. `F5`/`r` rescans
+  the current roots, and `--ui PATH` skips the home screen and scans PATH.
+- **Shell** — a `GtkWindow` with a custom `GtkHeaderBar`: Home, Back and Up
+  icon buttons, a Cairo treemap-style logo mark with "Quasar" and the current
+  folder name, a centred `TREEMAP` (or `HOME`) pill, and right-side icon
+  buttons for Settings, Terminal, Rescan and the Allocated/Apparent toggle. Below it sit a
   horizontally scrolled breadcrumb strip, six HUD tiles (On disk, Apparent,
   Files, Folders, Errors, Scan time) and a Cairo volume meter; the body is a
   treemap drawing area beside the optional largest-items panel. A bottom

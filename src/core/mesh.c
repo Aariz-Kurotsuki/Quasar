@@ -19,7 +19,7 @@
 static const char *const node_ids[DISK_MESH_COUNT] = {
     "atlas-terminal", "atex", "atfind", "atlas-edit", "atlas-monitor"};
 static const char *const node_labels[DISK_MESH_COUNT] = {
-    "Terminal", "ATEX", "AT-Find", "Edit", "Monitor"};
+    "Terminal", "ATEX", "AT-Find", "Lyra", "Orion"};
 
 const char *disk_mesh_node_id(DiskMeshKind kind) {
     if (kind < 0 || kind >= DISK_MESH_COUNT) return "";
@@ -252,12 +252,12 @@ char *disk_mesh_summary(const DiskMesh *mesh) {
         } else if (k == DISK_MESH_EDIT) {
             const char *base = n->path[0] ? strrchr(n->path, '/') : NULL;
             base = base && base[1] ? base + 1 : n->path;
-            fprintf(f, "Edit %s", base[0] ? base : "idle");
+            fprintf(f, "Lyra %s", base[0] ? base : "idle");
         } else if (k == DISK_MESH_MONITOR) {
             if (strcmp(n->state, "paused") == 0)
-                fputs("Monitor paused", f);
+                fputs("Orion paused", f);
             else
-                fprintf(f, "Monitor %.0f%% CPU", n->cpu);
+                fprintf(f, "Orion %.0f%% CPU", n->cpu);
         }
     }
     if (fclose(f) != 0) {
@@ -298,12 +298,12 @@ char *disk_mesh_details(const DiskMesh *mesh) {
             if (n->path[0]) fprintf(f, " at %s", n->path);
             if (n->version[0]) fprintf(f, " (v%s)", n->version);
         } else if (k == DISK_MESH_EDIT) {
-            fprintf(f, "ATLAS Edit — %s", n->path[0] ? n->path : "untitled");
+            fprintf(f, "Lyra — %s", n->path[0] ? n->path : "untitled");
             if (n->lang[0]) fprintf(f, " (%s)", n->lang);
             if (n->theme[0]) fprintf(f, ", theme %s", n->theme);
             if (n->version[0]) fprintf(f, " v%s", n->version);
         } else if (k == DISK_MESH_MONITOR) {
-            fprintf(f, "ATLAS Monitor — %.1f%% CPU, %.1f%% memory, %s",
+            fprintf(f, "Orion — %.1f%% CPU, %.1f%% memory, %s",
                     n->cpu, n->mem_pct, n->state[0] ? n->state : "live");
             if (n->version[0]) fprintf(f, " (v%s)", n->version);
         }

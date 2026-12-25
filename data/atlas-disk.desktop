@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=ATLAS Disk
+Name=Quasar
 GenericName=Disk Usage Analyzer
-Comment=Lightweight disk usage treemap with ATLAS constellation awareness
+Comment=Disk usage treemap with ATLAS constellation awareness
 Exec=atlas-disk --ui
 TryExec=atlas-disk
 Icon=atlas-disk

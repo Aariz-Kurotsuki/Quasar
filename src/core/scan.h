@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-/* Directory scanner for ATLAS Disk. Builds a compact tree in memory using
+/* Directory scanner for Quasar. Builds a compact tree in memory using
  * open/readdir/fstatat without following symlinks below the root. Hardlinked
  * regular files are counted in disk/apparent size once; per-directory file
  * children are capped and the remainder aggregated into an OTHER node so
