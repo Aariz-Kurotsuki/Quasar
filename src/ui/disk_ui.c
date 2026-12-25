@@ -1452,7 +1452,16 @@ static gboolean tick_cb(gpointer data) {
                                  snap.current[0] ? snap.current : "");
     gtk_label_set_text(GTK_LABEL(app->status), line);
     g_free(line);
-    gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app->spinner_bar));
+    /* Determinate marquee: keeps the bar lively without GTK's activity-mode
+     * tick callback, which keeps the frame clock running even after the bar
+     * is hidden again. */
+    {
+        double phase =
+            fmod((double)(g_get_monotonic_time() - app->scan_started) / 1200000.0,
+                 1.0);
+        double frac = phase < 0.5 ? phase * 2.0 : (1.0 - phase) * 2.0;
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->spinner_bar), frac);
+    }
     gint64 now = g_get_monotonic_time();
     if (now - app->last_status_write >= 250000) {
         app->last_status_write = now;
@@ -1522,6 +1531,7 @@ static void start_scan_paths(App *app, const char *const *paths, size_t n) {
     disk_fs_info(first_path, &app->fs);
     show_result_chrome(app);
     gtk_label_set_text(GTK_LABEL(app->title), "Scanning…");
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->spinner_bar), 0.0);
     gtk_widget_set_visible(app->spinner_bar, TRUE);
     gtk_label_set_text(GTK_LABEL(app->status), "Scanning…");
     gtk_widget_set_sensitive(app->back_btn, FALSE);

@@ -112,8 +112,10 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
   GTK. Starting another scan or destroying the window sets the job's cancel
   flag and detaches it from the UI; a superseded job frees its own result when
   its idle callback notices it is no longer current. A 100 ms main-loop timer
-  pulses the progress bar, shows progress text and writes `state:"scanning"`
-  status at most every 250 ms. Completion replaces the tree, resets zoom
+  advances the progress bar as a determinate fraction (never
+  `gtk_progress_bar_pulse`, whose activity-mode tick keeps GTK's frame clock
+  running after the bar is hidden), shows progress text and writes
+  `state:"scanning"` status at most every 250 ms. Completion replaces the tree, resets zoom
   history, writes `state:"idle"` status and chooses allocated weight unless
   the tree has no allocated bytes.
 - **Rendering** — the treemap is drawn inside a rounded card with a small
