@@ -87,12 +87,16 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
   current node or weight mode changes. Tiles get a rounded accent-tinted or
   monochrome gradient derived from the active theme, depth and an FNV hash of
   the name; aggregated `other files` tiles receive a clipped diagonal hatch;
-  large tiles show a clipped Pango name and size/share label. Selection and
-  hover outlines use the accent colour. The largest-items panel is a Cairo
-  drawing area with up to 12 rows (icon, name, size, share bar, type and
+  large tiles show a clipped Pango name and size/share label. The static
+  layer (shell, tiles, hatching and labels) is kept in a Cairo image surface
+  keyed by widget size, layout epoch, theme, weight mode, current node and
+  view weight; selection and hover outlines are drawn as cheap overlays on
+  top, and pointer-move redraws are coalesced to one per frame. The hover
+  card reuses one Pango layout and cached font descriptions while it follows
+  the pointer, clamped to the widget bounds. The largest-items panel is a
+  Cairo drawing area with up to 12 rows (icon, name, size, share bar, type and
   percentage), and the volume meter paints filesystem usage with the tree's
-  scanned share overlaid. The hover card is drawn over the treemap near the
-  pointer, clamped to the widget bounds.
+  scanned share overlaid.
 - **Icons, cursors and hover** — nodes map to symbolic icon-theme names
   (folder, image, video, audio, package, generic text) loaded with
   `gtk_icon_info_load_symbolic` and recoloured per theme into a hash cache

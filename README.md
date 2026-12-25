@@ -126,7 +126,7 @@ ATLAS Disk is a node in the ATLAS constellation (contract v1).
 written atomically (`ATLAS_CACHE_DIR`, else `XDG_CACHE_HOME`, else `~/.cache`):
 
 ```json
-{"node":"atlas-disk","contract":1,"version":"0.3.0","present":true,"pid":1234,
+{"node":"atlas-disk","contract":1,"version":"0.4.0","present":true,"pid":1234,
  "updated":1700000000,"root":"/home/me/Projects","state":"idle","files":4510,
  "dirs":320,"disk":123456789,"size":98765432,"errors":0,"elapsed_ms":812}
 ```
@@ -147,7 +147,7 @@ atlas-disk --status --json   # {"node":"atlas-disk","contract":1,...,"present":t
 atlas-disk --mesh --json     # {"node":"atlas-disk",...,"mesh":{...}}
 ```
 
-## Limitations in 0.3.0
+## Limitations in 0.4.0
 
 - Directory apparent sizes include the directory entry's own `st_size`; the
   apparent sum therefore differs slightly from the sum of file sizes.

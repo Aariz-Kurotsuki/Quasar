@@ -10,7 +10,7 @@
 #include <string.h>
 
 #ifndef DISK_VERSION
-#define DISK_VERSION "0.3.0"
+#define DISK_VERSION "0.4.0"
 #endif
 
 #define DISK_MESH_STATUS_MAX (64 * 1024)

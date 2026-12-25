@@ -11,7 +11,7 @@
 #include <time.h>
 
 #ifndef DISK_VERSION
-#define DISK_VERSION "0.3.0"
+#define DISK_VERSION "0.4.0"
 #endif
 
 static DiskProgress *g_progress;

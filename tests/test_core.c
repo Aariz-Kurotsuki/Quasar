@@ -609,7 +609,7 @@ static void test_report(const char *base) {
                   strcmp(out, "true") == 0,
               "report json present");
 #ifndef DISK_VERSION
-#define DISK_VERSION "0.3.0"
+#define DISK_VERSION "0.4.0"
 #endif
         check(disk_json_get_field(buf, "version", out, sizeof out) &&
                   strcmp(out, DISK_VERSION) == 0,

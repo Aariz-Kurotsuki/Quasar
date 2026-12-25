@@ -1,7 +1,7 @@
 #include "ui/disk_ui.h"
 
 #ifndef DISK_VERSION
-#define DISK_VERSION "0.3.0"
+#define DISK_VERSION "0.4.0"
 #endif
 
 #include "core/report.h"
@@ -118,7 +118,21 @@ typedef struct {
     bool layout_valid;
     int layout_w;
     int layout_h;
+    unsigned layout_epoch;
     bool use_disk;
+
+    /* Cached static treemap layer (tiles + labels). Hover and selection are
+     * drawn as cheap overlays so pointer movement never re-renders the map. */
+    cairo_surface_t *tm_cache;
+    int tm_cache_w;
+    int tm_cache_h;
+    unsigned tm_cache_epoch;
+    int tm_cache_theme;
+    bool tm_cache_use_disk;
+    const DiskNode *tm_cache_current;
+    unsigned long long tm_cache_view_weight;
+    bool tm_cache_valid;
+    guint hover_id;
 
     const DiskNode *hover;
     int hover_source; /* 0 none, 1 treemap, 2 panel */
@@ -793,10 +807,15 @@ static void set_hover(App *app, const DiskNode *node, int source) {
             app->hover_path = disk_node_path(node);
         }
     }
+    if (app->hover_id) {
+        g_source_remove(app->hover_id);
+        app->hover_id = 0;
+    }
+    bool top_dirty = app->hover_top >= 0 || source == 2;
     if (source != 2) app->hover_top = -1;
     update_status_label(app);
     if (app->area) gtk_widget_queue_draw(app->area);
-    if (app->top_area) gtk_widget_queue_draw(app->top_area);
+    if (app->top_area && top_dirty) gtk_widget_queue_draw(app->top_area);
 }
 
 /* ---------- zoom history ---------- */
@@ -816,6 +835,8 @@ static void history_push(App *app, const DiskNode *node) {
 static void invalidate_layout(App *app) {
     disk_layout_free(&app->layout);
     app->layout_valid = false;
+    app->layout_epoch++;
+    app->tm_cache_valid = false;
 }
 
 static void set_view(App *app, const DiskNode *node) {
@@ -1243,13 +1264,19 @@ static void draw_hover_card(App *app, cairo_t *cr, int w, int h) {
     cairo_fill(cr);
     cairo_restore(cr);
 
-    PangoLayout *layout = pango_cairo_create_layout(cr);
-    PangoFontDescription *fd_name =
-        pango_font_description_from_string("Sans Bold 10");
-    PangoFontDescription *fd_path =
-        pango_font_description_from_string("Sans 8");
-    PangoFontDescription *fd_size =
-        pango_font_description_from_string("Sans Bold 8.5");
+    /* The hover card is drawn on every pointer frame, so keep its layout
+     * and font descriptions alive instead of re-parsing them each time. */
+    static PangoLayout *card_layout;
+    static PangoFontDescription *fd_name, *fd_path, *fd_size;
+    if (!card_layout) {
+        card_layout = pango_cairo_create_layout(cr);
+        fd_name = pango_font_description_from_string("Sans Bold 10");
+        fd_path = pango_font_description_from_string("Sans 8");
+        fd_size = pango_font_description_from_string("Sans Bold 8.5");
+    } else {
+        pango_cairo_update_layout(cr, card_layout);
+    }
+    PangoLayout *layout = card_layout;
     double px = cx + 16.0;
     double maxw = cw - 32.0;
     char namebuf[256];
@@ -1314,13 +1341,9 @@ static void draw_hover_card(App *app, cairo_t *cr, int w, int h) {
         cairo_fill(cr);
         cairo_restore(cr);
     }
-    pango_font_description_free(fd_name);
-    pango_font_description_free(fd_path);
-    pango_font_description_free(fd_size);
-    g_object_unref(layout);
 }
 
-static void draw_treemap(App *app, cairo_t *cr, int w, int h) {
+static void draw_treemap_shell(App *app, cairo_t *cr, int w, int h) {
     const UiTheme *t = app->theme;
     cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
     set_color(cr, t->bg, 1.0);
@@ -1333,16 +1356,16 @@ static void draw_treemap(App *app, cairo_t *cr, int w, int h) {
     set_color(cr, t->border, 0.75);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
+}
 
-    if (!ensure_layout(app, w, h) || !app->current) {
-        draw_centered_message(app, cr, w, h,
-                              app->job ? "Scanning…" : "No data");
-        return;
-    }
-    if (app->layout.count <= 1 || app->current->nchildren == 0) {
-        draw_centered_message(app, cr, w, h, "This folder has no entries");
-        return;
-    }
+/* Static treemap content: shell, tiles, hatching and labels. Hover/selection
+ * overlays and the hover card are intentionally excluded so this can live in
+ * a cached surface between pointer moves. */
+static void draw_treemap_static(App *app, cairo_t *cr, int w, int h) {
+    const UiTheme *t = app->theme;
+    draw_treemap_shell(app, cr, w, h);
+    if (!ensure_layout(app, w, h) || !app->current) return;
+    if (app->layout.count <= 1 || app->current->nchildren == 0) return;
 
     const char *label_hex = t->text;
     const double ox = TM_INSET, oy = TM_INSET;
@@ -1447,6 +1470,26 @@ static void draw_treemap(App *app, cairo_t *cr, int w, int h) {
         }
         g_free(other_label);
 
+    }
+    cairo_restore(cr);
+    pango_font_description_free(fd_name);
+    pango_font_description_free(fd_size);
+    g_object_unref(layout);
+}
+
+/* Draw selection and hover outlines on top of the cached treemap surface. */
+static void draw_treemap_overlays(App *app, cairo_t *cr) {
+    const UiTheme *t = app->theme;
+    const double ox = TM_INSET, oy = TM_INSET;
+    for (size_t i = 1; i < app->layout.count; i++) {
+        const DiskRect *r = &app->layout.items[i];
+        if (r->node != app->selected && r->node != app->hover) continue;
+        double x = ox + r->x + 0.5, y = oy + r->y + 0.5;
+        double tw = r->w - 1.0, th = r->h - 1.0;
+        if (tw < 1.5 || th < 1.5) continue;
+        double rad = fmin(tw, th) * 0.06;
+        if (rad > 5.0) rad = 5.0;
+        if (tw < 6.0 || th < 6.0) rad = 0.0;
         if (r->node == app->selected) {
             rounded_rect(cr, x + 0.75, y + 0.75, tw - 1.5, th - 1.5, rad);
             set_color(cr, t->accent, 0.92);
@@ -1463,11 +1506,61 @@ static void draw_treemap(App *app, cairo_t *cr, int w, int h) {
         }
         cairo_set_line_width(cr, 1.0);
     }
-    cairo_restore(cr);
-    pango_font_description_free(fd_name);
-    pango_font_description_free(fd_size);
-    g_object_unref(layout);
+}
 
+static void rebuild_treemap_cache(App *app, int w, int h) {
+    if (app->tm_cache) {
+        cairo_surface_destroy(app->tm_cache);
+        app->tm_cache = NULL;
+    }
+    app->tm_cache = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(app->tm_cache) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(app->tm_cache);
+        app->tm_cache = NULL;
+        app->tm_cache_valid = false;
+        return;
+    }
+    cairo_t *scr = cairo_create(app->tm_cache);
+    draw_treemap_static(app, scr, w, h);
+    cairo_destroy(scr);
+    app->tm_cache_w = w;
+    app->tm_cache_h = h;
+    app->tm_cache_epoch = app->layout_epoch;
+    app->tm_cache_theme = app->theme_idx;
+    app->tm_cache_use_disk = app->use_disk;
+    app->tm_cache_current = app->current;
+    app->tm_cache_view_weight = app->view_weight;
+    app->tm_cache_valid = true;
+}
+
+static void draw_treemap(App *app, cairo_t *cr, int w, int h) {
+    if (!ensure_layout(app, w, h) || !app->current) {
+        draw_treemap_shell(app, cr, w, h);
+        draw_centered_message(app, cr, w, h,
+                              app->job ? "Scanning…" : "No data");
+        return;
+    }
+    if (app->layout.count <= 1 || app->current->nchildren == 0) {
+        draw_treemap_shell(app, cr, w, h);
+        draw_centered_message(app, cr, w, h, "This folder has no entries");
+        return;
+    }
+    bool fresh = app->tm_cache_valid && app->tm_cache &&
+                 app->tm_cache_w == w && app->tm_cache_h == h &&
+                 app->tm_cache_epoch == app->layout_epoch &&
+                 app->tm_cache_theme == app->theme_idx &&
+                 app->tm_cache_use_disk == app->use_disk &&
+                 app->tm_cache_current == app->current &&
+                 app->tm_cache_view_weight == app->view_weight;
+    if (!fresh) rebuild_treemap_cache(app, w, h);
+    if (app->tm_cache) {
+        cairo_set_source_surface(cr, app->tm_cache, 0.0, 0.0);
+        cairo_paint(cr);
+        draw_treemap_overlays(app, cr);
+    } else {
+        draw_treemap_static(app, cr, w, h);
+        draw_treemap_overlays(app, cr);
+    }
     if (app->hover_source == 1 && app->hover)
         draw_hover_card(app, cr, w, h);
 }
@@ -1490,6 +1583,21 @@ static const DiskRect *hit_at(App *app, double x, double y) {
     return r;
 }
 
+static gboolean hover_tick_cb(gpointer data) {
+    App *app = data;
+    app->hover_id = 0;
+    if (app->destroyed) return G_SOURCE_REMOVE;
+    if (app->area && app->hover_source == 1) gtk_widget_queue_draw(app->area);
+    return G_SOURCE_REMOVE;
+}
+
+/* Coalesce pointer-move redraws to one per frame while the hover card
+ * follows the cursor; the card always uses the latest mouse position. */
+static void schedule_hover_redraw(App *app) {
+    if (!app->hover_id)
+        app->hover_id = g_timeout_add(16, hover_tick_cb, app);
+}
+
 static void update_hover(App *app, double x, double y) {
     const DiskRect *r = hit_at(app, x, y);
     const DiskNode *node = r ? r->node : NULL;
@@ -1498,7 +1606,7 @@ static void update_hover(App *app, double x, double y) {
     if (node != app->hover || (node && app->hover_source != 1)) {
         set_hover(app, node, 1);
     } else if (node) {
-        gtk_widget_queue_draw(app->area);
+        schedule_hover_redraw(app);
     }
     set_area_cursor(app, app->area, node != NULL, &app->cursor_hand_area);
 }
@@ -2003,6 +2111,7 @@ static void set_theme(App *app, int idx) {
     if (idx < 0 || idx >= THEME_COUNT) return;
     app->theme_idx = idx;
     app->theme = theme_at(idx);
+    app->tm_cache_valid = false;
     apply_theme_css(app);
     update_theme_buttons(app);
     if (app->logo) gtk_widget_queue_draw(app->logo);
@@ -2201,6 +2310,15 @@ static void on_destroy(GtkWidget *widget, gpointer data) {
         g_source_remove(app->tick_id);
         app->tick_id = 0;
     }
+    if (app->hover_id) {
+        g_source_remove(app->hover_id);
+        app->hover_id = 0;
+    }
+    if (app->tm_cache) {
+        cairo_surface_destroy(app->tm_cache);
+        app->tm_cache = NULL;
+    }
+    app->tm_cache_valid = false;
     invalidate_layout(app);
     disk_node_free(app->tree);
     app->tree = NULL;
