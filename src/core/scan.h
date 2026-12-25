@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 /* Directory scanner for Quasar. Builds a compact tree in memory using
@@ -20,16 +21,16 @@ typedef enum {
 } DiskNodeKind;
 
 typedef struct DiskNode {
-    char *name;
+    char *name;                /* points into this allocation, or NULL */
     struct DiskNode *parent;
     struct DiskNode **children;
-    size_t nchildren;
-    size_t cap_children;
     unsigned long long disk;   /* allocated bytes (st_blocks * 512), saturated */
     unsigned long long size;   /* apparent bytes (st_size), saturated */
     unsigned long long files;  /* non-directory entries in subtree */
     unsigned long long dirs;   /* directories in subtree, including this one */
     unsigned long long errors; /* unreadable/stat failures in subtree */
+    uint32_t nchildren;
+    uint32_t cap_children;
     DiskNodeKind kind;
 } DiskNode;
 

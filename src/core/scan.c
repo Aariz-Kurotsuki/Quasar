@@ -9,6 +9,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/sysmacros.h>
+#endif
 #if defined(__linux__) && defined(SYS_ioprio_set)
 #include <sys/syscall.h>
 extern long syscall(long number, ...);
@@ -32,14 +35,15 @@ static char *dup_str(const char *s) {
 }
 
 DiskNode *disk_node_new(const char *name, DiskNodeKind kind) {
-    DiskNode *n = calloc(1, sizeof *n);
+    /* Name bytes live in the same allocation as the node: one malloc/free per
+     * entry instead of two, and no allocator header per name. calloc leaves
+     * the trailing byte as the NUL terminator. */
+    size_t len = name ? strlen(name) : 0;
+    DiskNode *n = calloc(1, sizeof *n + len + 1);
     if (!n) return NULL;
     if (name) {
-        n->name = dup_str(name);
-        if (!n->name) {
-            free(n);
-            return NULL;
-        }
+        n->name = (char *)(n + 1);
+        memcpy(n->name, name, len);
     }
     n->kind = kind;
     return n;
@@ -48,11 +52,12 @@ DiskNode *disk_node_new(const char *name, DiskNodeKind kind) {
 bool disk_node_add_child(DiskNode *parent, DiskNode *child) {
     if (!parent || !child) return false;
     if (parent->nchildren == parent->cap_children) {
-        size_t ncap = parent->cap_children ? parent->cap_children * 2 : 8;
+        size_t ncap = parent->cap_children ? (size_t)parent->cap_children * 2 : 8;
+        if (ncap > UINT32_MAX) return false;
         DiskNode **nc = realloc(parent->children, ncap * sizeof *nc);
         if (!nc) return false;
         parent->children = nc;
-        parent->cap_children = ncap;
+        parent->cap_children = (uint32_t)ncap;
     }
     parent->children[parent->nchildren++] = child;
     child->parent = parent;
@@ -69,7 +74,6 @@ void disk_node_free(DiskNode *node) {
     for (size_t i = 0; i < node->nchildren; i++)
         disk_node_free(node->children[i]);
     free(node->children);
-    free(node->name);
     free(node);
 }
 
@@ -584,6 +588,22 @@ static void scan_task(Worker *w, ScanTask *task) {
         return;
     }
 
+    /* Reserve the exact final child count (files, aggregate and queued
+     * subdirectories) once, avoiding realloc growth slack per directory. */
+    size_t nreserve = ntop + (other_files > 0 ? 1 : 0) + nsubdirs;
+    if (nreserve > 0 && nreserve <= UINT32_MAX) {
+        DiskNode **nc = realloc(node->children, nreserve * sizeof *nc);
+        if (!nc) {
+            top_free(top, ntop);
+            free(top);
+            free_subdirs(subdirs, nsubdirs);
+            disk_node_free(node);
+            abort_pool(p, false, true);
+            return;
+        }
+        node->children = nc;
+        node->cap_children = (uint32_t)nreserve;
+    }
     for (size_t i = 0; i < ntop; i++) {
         DiskNode *f = disk_node_new(top[i].name, DISK_NODE_FILE);
         if (!f) {
@@ -733,6 +753,275 @@ static void *worker_main(void *arg) {
     }
 }
 
+/* ---------- worker sizing ---------- */
+
+#if defined(__linux__)
+/* Reads a single small text file that is expected to contain an integer.
+ * Returns -1 when the file is missing, unreadable or not an integer. Every
+ * probe is best-effort: sysfs and cgroup files may not exist in containers,
+ * on other init systems or under sandboxed filesystems. */
+static long read_small_long(const char *path) {
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    char buf[64];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    if (n == 0) return -1;
+    buf[n] = '\0';
+    char *end = NULL;
+    long v = strtol(buf, &end, 10);
+    if (end == buf) return -1;
+    return v;
+}
+
+/* 1 = rotational, 0 = non-rotational, -1 = unknown (not a block device in
+ * sysfs, e.g. tmpfs, network mounts or non-sysfs systems). Partitions have no
+ * queue directory of their own; the queue lives on the parent whole disk, so
+ * a missing direct probe retries one level up. */
+static int rotational_for_dev(dev_t dev) {
+    char link[64];
+    snprintf(link, sizeof link, "/sys/dev/block/%u:%u",
+             (unsigned)major(dev), (unsigned)minor(dev));
+    char real[PATH_MAX];
+    if (!realpath(link, real)) return -1;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/queue/rotational", real);
+    long v = (n > 0 && (size_t)n < sizeof path) ? read_small_long(path) : -1;
+    if (v != 0 && v != 1) {
+        char *slash = strrchr(real, '/');
+        if (slash && slash != real) {
+            *slash = '\0';
+            n = snprintf(path, sizeof path, "%s/queue/rotational", real);
+            v = (n > 0 && (size_t)n < sizeof path) ? read_small_long(path) : -1;
+        }
+    }
+    if (v == 0) return 0;
+    if (v == 1) return 1;
+    return -1;
+}
+
+/* Decodes the octal escapes used for spaces and special characters in
+ * mountinfo mountpoints and sources. */
+static void mountinfo_unescape(char *s) {
+    char *r = s, *w = s;
+    while (*r) {
+        if (r[0] == '\\' && r[1] >= '0' && r[1] <= '7' &&
+            r[2] >= '0' && r[2] <= '7' && r[3] >= '0' && r[3] <= '7') {
+            *w++ = (char)(((r[1] - '0') << 6) | ((r[2] - '0') << 3) |
+                          (r[3] - '0'));
+            r += 4;
+        } else {
+            *w++ = *r++;
+        }
+    }
+    *w = '\0';
+}
+
+/* Resolves the root path's mount source from mountinfo and maps it to a block
+ * device. Needed for btrfs subvolumes whose st_dev is an anonymous device with
+ * no sysfs entry, and for overlay/bind mounts. Best-effort: returns -1 when
+ * the filesystem has no block device (tmpfs, network) or files are missing. */
+static int rotational_from_mountinfo(const char *root) {
+    char *rp = realpath(root, NULL);
+    if (!rp) return -1;
+    FILE *f = fopen("/proc/self/mountinfo", "re");
+    if (!f) {
+        free(rp);
+        return -1;
+    }
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    char best_src[PATH_MAX] = "";
+    size_t best_len = 0;
+    while ((len = getline(&line, &cap, f)) > 0) {
+        if (len > 0 && line[len - 1] == '\n') line[len - 1] = '\0';
+        /* id parent major:minor root mountpoint options ... - fstype source */
+        char *save = NULL;
+        char *tok = strtok_r(line, " ", &save);
+        for (int i = 0; i < 3 && tok; i++) tok = strtok_r(NULL, " ", &save);
+        char *mp = strtok_r(NULL, " ", &save); /* field 5: mountpoint */
+        if (!mp) continue;
+        mountinfo_unescape(mp);
+        char *dash = NULL;
+        while ((tok = strtok_r(NULL, " ", &save))) {
+            if (strcmp(tok, "-") == 0) {
+                dash = tok;
+                break;
+            }
+        }
+        if (!dash) continue;
+        tok = strtok_r(NULL, " ", &save); /* fstype */
+        char *src = tok ? strtok_r(NULL, " ", &save) : NULL;
+        if (!src) continue;
+        mountinfo_unescape(src);
+        size_t mplen = strlen(mp);
+        if (mplen == 0) continue;
+        int match = (mplen == 1 && mp[0] == '/') ||
+                    (strncmp(rp, mp, mplen) == 0 &&
+                     (rp[mplen] == '\0' || rp[mplen] == '/'));
+        if (match && (best_len == 0 || mplen > best_len)) {
+            best_len = mplen;
+            if (snprintf(best_src, sizeof best_src, "%s", src) >=
+                (int)sizeof best_src)
+                best_len = 0;
+        }
+    }
+    free(line);
+    fclose(f);
+    free(rp);
+    if (best_len == 0 || best_src[0] != '/') return -1;
+    struct stat st;
+    if (stat(best_src, &st) != 0 || !S_ISBLK(st.st_mode)) return -1;
+    return rotational_for_dev(st.st_rdev);
+}
+
+static int device_is_rotational(dev_t dev, const char *root) {
+    int v = rotational_for_dev(dev);
+    if (v >= 0) return v;
+    return rotational_from_mountinfo(root);
+}
+
+/* Parses a cgroup v2 cpu.max file. Returns the rounded-up CPU allowance, or 0
+ * for "max", a malformed file or a missing file. */
+static int parse_cpu_max(const char *path) {
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
+    char quota[32], period[32];
+    int got = fscanf(f, "%31s %31s", quota, period);
+    fclose(f);
+    if (got != 2 || strcmp(quota, "max") == 0) return 0;
+    char *e1 = NULL, *e2 = NULL;
+    long q = strtol(quota, &e1, 10);
+    long p = strtol(period, &e2, 10);
+    if (e1 == quota || e2 == period || q <= 0 || p <= 0) return 0;
+    long lim = (q + p - 1) / p;
+    if (lim < 1) lim = 1;
+    if (lim > 1024) lim = 1024;
+    return (int)lim;
+}
+
+/* cgroup v1 stores quota and period in two files. */
+static int parse_cgroup_v1_dir(const char *dir) {
+    char quota[PATH_MAX], period[PATH_MAX];
+    if (snprintf(quota, sizeof quota, "%s/cpu.cfs_quota_us", dir) >=
+            (int)sizeof quota ||
+        snprintf(period, sizeof period, "%s/cpu.cfs_period_us", dir) >=
+            (int)sizeof period)
+        return 0;
+    long q = read_small_long(quota);
+    long p = read_small_long(period);
+    if (q <= 0 || p <= 0) return 0;
+    long lim = (q + p - 1) / p;
+    if (lim < 1) lim = 1;
+    if (lim > 1024) lim = 1024;
+    return (int)lim;
+}
+
+/* Walks a cgroup path and its ancestors, returning the tightest CPU limit.
+ * Reads the controller hierarchy because the limit may sit on a parent slice
+ * while the leaf reports "max". */
+static int cgroup_walk_limit(const char *base, const char *rel, int v2) {
+    if (!rel || rel[0] != '/' || strstr(rel, "..")) return 0;
+    char dir[PATH_MAX];
+    int n = snprintf(dir, sizeof dir, "%s%s", base, rel);
+    if (n <= 0 || (size_t)n >= sizeof dir) return 0;
+    size_t baselen = strlen(base);
+    int best = 0;
+    for (;;) {
+        char file[PATH_MAX];
+        int lim = 0;
+        if (v2) {
+            int fn = snprintf(file, sizeof file, "%s/cpu.max", dir);
+            if (fn > 0 && (size_t)fn < sizeof file)
+                lim = parse_cpu_max(file);
+        } else {
+            lim = parse_cgroup_v1_dir(dir);
+        }
+        if (lim > 0 && (best == 0 || lim < best)) best = lim;
+        if (strlen(dir) <= baselen) break;
+        char *slash = strrchr(dir, '/');
+        if (!slash || (size_t)(slash - dir) < baselen) break;
+        *slash = '\0';
+    }
+    return best;
+}
+
+/* Rounded-up CPU allowance from cgroup v2 (cpu.max) or v1, or 0 if unlimited
+ * / unavailable. */
+static int cgroup_cpu_limit(void) {
+    FILE *f = fopen("/proc/self/cgroup", "re");
+    if (!f) return parse_cpu_max("/sys/fs/cgroup/cpu.max");
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    int limit = 0;
+    while ((len = getline(&line, &cap, f)) > 0) {
+        if (len > 0 && line[len - 1] == '\n') line[len - 1] = '\0';
+        if (strncmp(line, "0::", 3) == 0) {
+            int v = cgroup_walk_limit("/sys/fs/cgroup", line + 3, 1);
+            if (v > 0 && (limit == 0 || v < limit)) limit = v;
+            continue;
+        }
+        char *save = NULL;
+        char *id = strtok_r(line, ":", &save);
+        char *ctrls = strtok_r(NULL, ":", &save);
+        char *path = strtok_r(NULL, ":", &save);
+        (void)id;
+        if (!ctrls || !path) continue;
+        int has_cpu = 0;
+        char *c = ctrls;
+        while (c && *c) {
+            char *comma = strchr(c, ',');
+            if (comma) *comma = '\0';
+            if (strcmp(c, "cpu") == 0) has_cpu = 1;
+            c = comma ? comma + 1 : NULL;
+        }
+        if (!has_cpu) continue;
+        const char *bases[2] = {"/sys/fs/cgroup/cpu,cpuacct",
+                                "/sys/fs/cgroup/cpu"};
+        for (int i = 0; i < 2; i++) {
+            int v = cgroup_walk_limit(bases[i], path, 0);
+            if (v > 0) {
+                if (limit == 0 || v < limit) limit = v;
+                break;
+            }
+        }
+    }
+    free(line);
+    fclose(f);
+    if (limit == 0) limit = parse_cpu_max("/sys/fs/cgroup/cpu.max");
+    return limit;
+}
+#endif
+
+/* Picks the scan worker count from the online CPUs, cgroup CPU allowance and
+ * the target device's seek profile. Parallel metadata reads help on SSDs,
+ * RAM-backed and network filesystems, while a rotational disk gains less and
+ * loses throughput to seek thrashing, so it is capped at two workers. */
+static int choose_scan_workers(dev_t dev, const char *root) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int nw = ncpu > 1 ? (int)ncpu : 1;
+    if (nw > 4) nw = 4;
+#if defined(__linux__)
+    int cg = cgroup_cpu_limit();
+    if (cg > 0 && cg < nw) nw = cg;
+    if (device_is_rotational(dev, root) == 1 && nw > 2) nw = 2;
+#else
+    (void)dev;
+    (void)root;
+#endif
+    const char *ev = getenv("ATLAS_DISK_THREADS");
+    if (ev && *ev) {
+        char *end = NULL;
+        long v = strtol(ev, &end, 10);
+        if (end && *end == '\0' && v >= 1 && v <= 8) nw = (int)v;
+    }
+    if (nw < 1) nw = 1;
+    if (nw > 8) nw = 8;
+    return nw;
+}
+
 DiskNode *disk_scan(const char *root, DiskProgress *prog, char *err,
                     size_t errsz) {
     if (err && errsz) err[0] = '\0';
@@ -785,10 +1074,7 @@ DiskNode *disk_scan(const char *root, DiskProgress *prog, char *err,
 
     Worker workers[8];
     pthread_t tids[8];
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    int nw = ncpu > 1 ? (int)ncpu : 1;
-    if (nw > 4) nw = 4;
-    if (nw < 1) nw = 1;
+    int nw = choose_scan_workers(rst.st_dev, root);
     for (int i = 0; i < nw; i++) memset(&workers[i], 0, sizeof workers[i]);
 
     int started = 0;

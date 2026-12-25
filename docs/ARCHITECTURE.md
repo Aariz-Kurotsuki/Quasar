@@ -9,8 +9,17 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
 
 - **`scan.c` / `scan.h`** — the directory walker. `disk_scan` validates the
   root with `stat` (following a symlink at the root only), then fans the walk
-  out over a bounded worker pool (CPUs, capped at four; the calling thread is
-  one of them). Each directory is one task; a worker opens it with
+  out over a bounded worker pool (the calling thread is one of them). Worker
+  count starts from online CPUs capped at four, is lowered by the cgroup v2
+  `cpu.max` / v1 CFS quota (resolved through `/proc/self/cgroup`, walking
+  ancestor groups), and is capped at two when the target device is rotational.
+  Rotational detection reads `/sys/dev/block/<maj>:<min>/queue/rotational`,
+  falls back to the parent whole-disk queue for partitions, and for anonymous
+  btrfs/overlay devices resolves the longest-prefix mount source from
+  `/proc/self/mountinfo` before probing; every failure leaves the worker count
+  unchanged, so unknown, RAM-backed and network filesystems use the CPU cap.
+  `ATLAS_DISK_THREADS=1..8` overrides the result for tests. Each directory is
+  one task; a worker opens it with
   `open(O_DIRECTORY|O_NOFOLLOW)`, reads it with `fdopendir` / `readdir` /
   `fstatat(AT_SYMLINK_NOFOLLOW)` (entries whose `d_type` is `DT_DIR` skip
   the stat and are confirmed when opened) and queues its subdirectories.
@@ -23,8 +32,12 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
   counts, while totals are counted once. Each directory keeps the 32 largest
   non-directory entries and folds the remainder into an `OTHER` node
   (`other files (N)`). Totals use saturating
-  addition. Unreadable directories, stat failures and depth limits (>256)
-  increment `errors` instead of aborting. Nodes are sorted by allocated bytes
+  addition. `DiskNode` keeps its name bytes inline in the same allocation as
+  the node (one malloc/free per entry, 80 bytes plus the name on 64-bit), uses
+  32-bit child counts and reserves each directory's exact final child capacity
+  (files, aggregate and queued subdirectories) in one realloc. Unreadable
+  directories, stat failures and depth limits (>256) increment `errors`
+  instead of aborting. Nodes are sorted by allocated bytes
   descending (apparent size and name break ties). Workers accumulate counters
   locally and add them to `DiskProgress` under its mutex in batches (every
   512 entries and once per directory), which avoids per-file lock traffic; the
