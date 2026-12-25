@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (version) {
-        printf("atlas-disk %s\n", DISK_VERSION);
+        printf("Quasar %s (atlas-disk)\n", DISK_VERSION);
         return 0;
     }
     if (status) {
