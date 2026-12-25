@@ -16,8 +16,8 @@ CORE_SRC := src/core/scan.c src/core/util.c src/core/json.c \
             src/core/treemap.c src/core/report.c src/core/status.c \
             src/core/mesh.c
 CORE_HDR := $(wildcard src/core/*.h)
-GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0 2>/dev/null)
-GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0 2>/dev/null)
+GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0 x11 2>/dev/null)
+GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0 x11 2>/dev/null)
 HAVE_GTK := $(shell $(PKG_CONFIG) --exists gtk+-3.0 2>/dev/null && echo 1)
 
 ifneq ($(HAVE_GTK),)

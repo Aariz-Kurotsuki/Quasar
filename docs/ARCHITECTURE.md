@@ -120,9 +120,21 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
   window, header, buttons, breadcrumbs, HUD tiles, status bar, popover, menus
   and tooltips. `apply_theme_css` also clears the icon cache so icons are
   recoloured. The Settings popover is built at startup and anchored to its
-  button; it lists theme buttons (active one highlighted), a panel checkbox
-  and shortcut hints. Theme and panel choices are loaded from and saved to
+  button; it lists theme buttons (active one highlighted), a panel checkbox,
+  Header glass controls (transparency slider 0–80 step 5, blur check) and
+  shortcut hints. Theme, panel and glass choices are loaded from and saved to
   `$XDG_CONFIG_HOME/atlas-disk/disk.conf` with fallbacks for legacy ids.
+  When the screen is composited (RGBA visual available) and
+  `header_transparency` is above 0, the window background becomes
+  transparent, the title bar and `.disk-hud` strip carry the matching alpha,
+  and the body (`.disk-body`), home page, status bar and Cairo surfaces stay
+  opaque; without a compositor every surface stays opaque. The window requests
+  an RGBA visual when composited, publishes
+  `_KDE_NET_WM_BLUR_BEHIND_REGION` rectangles for the header bar and the
+  visible HUD strip when `header_blur` is on, and refreshes them on window
+  resize and stack page changes. `ATLAS_DISK_GLASS=1` forces the glass path
+  on a non-composited test display and `ATLAS_DISK_DUMP_CSS=path` writes the
+  generated CSS for verification.
 - **Interaction** — motion picks the deepest rectangle under the pointer
   (accounting for the card inset) for the hover card/status line; click zooms
   to the clicked directory or the parent of a clicked file, pushing the

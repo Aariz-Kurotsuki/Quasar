@@ -57,9 +57,10 @@ helper, squarified treemap layout and Cairo renderer are its own C modules.
 
 ## Build and run
 
-Needs a C99 compiler, `make`, `pkg-config` and GTK3 development headers
-(`gtk+-3.0`). Without GTK3 the CLI still builds and `--ui` reports that the
-window is unavailable.
+Needs a C99 compiler, `make`, `pkg-config` and GTK3 and X11 development
+headers (`gtk+-3.0`, `x11`; for example `libgtk-3-dev` and `libx11-dev` on
+Debian/Ubuntu). Without GTK3 the CLI still builds and `--ui` reports that
+the window is unavailable.
 
 ```sh
 make                  # builds ./atlas-disk
@@ -116,9 +117,21 @@ allocated size. The JSON report contains `node`, `contract`, `version`,
   `atlas-terminal` is not installed). Nothing is spawned while a scan is
   running.
 - **Settings** (the gear button) opens the Appearance popover: pick one of the
-  eight themes or toggle the largest-items panel. Choices are saved to
-  `$XDG_CONFIG_HOME/atlas-disk/disk.conf` (else
-  `~/.config/atlas-disk/disk.conf`) as `theme=...` and `panel=0|1`.
+  eight themes, toggle the largest-items panel, or set **Header glass** —
+  a Header transparency slider (0–80% in 5% steps) and **Blur behind header
+  bars**. Choices are saved to `$XDG_CONFIG_HOME/atlas-disk/disk.conf` (else
+  `~/.config/atlas-disk/disk.conf`) as `theme=...`, `panel=0|1`,
+  `header_transparency=0..80` and `header_blur=0|1`.
+
+### Header glass
+
+On a compositing window manager the title bar and the HUD strip (breadcrumbs
+and stat tiles) turn translucent at the chosen transparency, and the
+compositor blurs behind them when it supports
+`_KDE_NET_WM_BLUR_BEHIND_REGION`. Everything else stays solid: the treemap,
+the largest-items panel, the home screen, the overlays and the status bar.
+Without a compositor the window ignores the glass settings and stays opaque;
+settings are still saved and apply again in a composited session.
 - **q** or **Ctrl+Q** closes the window.
 
 ### Themes

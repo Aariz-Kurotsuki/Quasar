@@ -18,6 +18,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef GDK_WINDOWING_X11
+#include <gdk/gdkx.h>
+#include <X11/Xatom.h>
+#endif
+
 #define DISK_PI 3.14159265358979323846
 #define TOP_MAX 12
 #define TM_OUT 8.0
@@ -93,6 +98,8 @@ enum { TILE_DISK = 0, TILE_SIZE, TILE_FILES, TILE_DIRS, TILE_ERRORS, TILE_TIME,
 typedef struct {
     GtkWidget *window;
     GtkWidget *header;
+    GtkWidget *hud;        /* top chrome strip: crumbs + stat tiles */
+    GtkWidget *body;       /* opaque content area under the HUD */
     GtkWidget *logo;
     GtkWidget *title;      /* header subtitle: current folder name */
     GtkWidget *page_pill;
@@ -179,6 +186,13 @@ typedef struct {
     int theme_idx;
     const UiTheme *theme;
     bool show_panel;
+    int header_transparency; /* percent 0..80, default 0 (opaque) */
+    bool header_blur;        /* ask compositor to blur behind header + HUD */
+    bool glass;              /* RGBA visual available (composited or forced) */
+    bool blur_region_set;
+    GtkWidget *prefs_trans_scale;
+    GtkWidget *prefs_trans_value;
+    GtkWidget *prefs_blur_check;
 
     GHashTable *icon_cache;
     GdkCursor *hand_cursor;
@@ -394,9 +408,35 @@ static char *config_path(void) {
     return g_strdup_printf("%s/.config/atlas-disk/disk.conf", home);
 }
 
+static int clamp_transparency(int v) {
+    if (v < 0) return 0;
+    if (v > 80) return 80;
+    return v;
+}
+
+static int parse_transparency(const char *v, int fallback) {
+    if (!v) return fallback;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v) return fallback;
+    if (end && *end == '%') end++;
+    if (!end || *end != 0) return fallback;
+    if (n < 0) n = 0;
+    if (n > 80) n = 80;
+    return (int)n;
+}
+
+static bool parse_flag(const char *v) {
+    if (!v) return false;
+    return strcmp(v, "1") == 0 || strcmp(v, "true") == 0 ||
+           strcmp(v, "yes") == 0 || strcmp(v, "on") == 0;
+}
+
 static void load_config(App *app) {
     app->theme_idx = 0;
     app->show_panel = true;
+    app->header_transparency = 0;
+    app->header_blur = false;
     char *path = config_path();
     if (!path) return;
     char *data = NULL;
@@ -415,6 +455,11 @@ static void load_config(App *app) {
             app->theme_idx = theme_index(p + 6);
         } else if (strncmp(p, "panel=", 6) == 0) {
             app->show_panel = strcmp(p + 6, "0") != 0;
+        } else if (strncmp(p, "header_transparency=", 20) == 0) {
+            app->header_transparency =
+                parse_transparency(p + 20, app->header_transparency);
+        } else if (strncmp(p, "header_blur=", 12) == 0) {
+            app->header_blur = parse_flag(p + 12);
         }
         if (!nl) break;
         p = nl + 1;
@@ -433,9 +478,11 @@ static void save_config(const App *app) {
         disk_mkdir_p(dir, 0700);
     }
     g_free(dir);
-    char *text = g_strdup_printf("theme=%s\npanel=%d\n",
-                                 themes[app->theme_idx].id,
-                                 app->show_panel ? 1 : 0);
+    char *text = g_strdup_printf(
+        "theme=%s\npanel=%d\nheader_transparency=%d\nheader_blur=%d\n",
+        themes[app->theme_idx].id, app->show_panel ? 1 : 0,
+        clamp_transparency(app->header_transparency),
+        app->header_blur ? 1 : 0);
     disk_write_atomic(path, text, strlen(text), NULL, 0);
     g_free(text);
     free(path);
@@ -572,6 +619,85 @@ static void draw_node_icon(App *app, cairo_t *cr, const DiskNode *node,
                        accent ? app->theme->accent : app->theme->text, alpha);
 }
 
+/* Ask a compositor to blur only the top chrome (title bar and HUD strip)
+ * via the widely supported _KDE_NET_WM_BLUR_BEHIND_REGION hint. Unsupported
+ * compositors simply ignore the property. */
+static void update_blur_region(App *app) {
+#ifdef GDK_WINDOWING_X11
+    if (!app || !app->window) return;
+    GdkWindow *gw = gtk_widget_get_window(app->window);
+    if (!gw || !GDK_IS_X11_WINDOW(gw)) return;
+    Display *dpy = GDK_WINDOW_XDISPLAY(gw);
+    Window xid = GDK_WINDOW_XID(gw);
+    Atom atom = XInternAtom(dpy, "_KDE_NET_WM_BLUR_BEHIND_REGION", False);
+    if (!atom) return;
+    bool hdr = app->glass && app->header_blur &&
+               clamp_transparency(app->header_transparency) > 0;
+    GtkWidget *widgets[2] = {app->header, app->hud};
+    unsigned long rects[8];
+    int n = 0;
+    if (hdr) {
+        for (int i = 0; i < 2; i++) {
+            GtkWidget *w = widgets[i];
+            if (!w || !gtk_widget_get_visible(w) ||
+                !gtk_widget_get_mapped(w))
+                continue;
+            int width = gtk_widget_get_allocated_width(w);
+            int height = gtk_widget_get_allocated_height(w);
+            if (width < 2 || height < 2) continue;
+            int x = 0, y = 0;
+            if (!gtk_widget_translate_coordinates(w, app->window, 0, 0, &x,
+                                                  &y))
+                continue;
+            if (x < 0) {
+                width += x;
+                x = 0;
+            }
+            if (y < 0) {
+                height += y;
+                y = 0;
+            }
+            if (width < 2 || height < 2) continue;
+            rects[n * 4 + 0] = (unsigned long)x;
+            rects[n * 4 + 1] = (unsigned long)y;
+            rects[n * 4 + 2] = (unsigned long)width;
+            rects[n * 4 + 3] = (unsigned long)height;
+            n++;
+        }
+    }
+    if (n <= 0) {
+        if (app->blur_region_set) {
+            XDeleteProperty(dpy, xid, atom);
+            XFlush(dpy);
+            app->blur_region_set = false;
+        }
+        return;
+    }
+    XChangeProperty(dpy, xid, atom, XA_CARDINAL, 32, PropModeReplace,
+                    (unsigned char *)rects, n * 4);
+    XFlush(dpy);
+    app->blur_region_set = true;
+#else
+    (void)app;
+#endif
+}
+
+static gboolean on_window_size_allocate(GtkWidget *widget,
+                                        GdkRectangle *allocation,
+                                        gpointer data) {
+    (void)widget;
+    (void)allocation;
+    update_blur_region(data);
+    return FALSE;
+}
+
+static void on_visible_child_notify(GObject *obj, GParamSpec *pspec,
+                                    gpointer data) {
+    (void)obj;
+    (void)pspec;
+    update_blur_region(data);
+}
+
 /* ---------- CSS ---------- */
 
 static void apply_theme_css(App *app) {
@@ -588,15 +714,38 @@ static void apply_theme_css(App *app) {
     hex_rgba(t->panel, 1.0, pop_bg, sizeof pop_bg);
     hex_rgba(t->bg, 1.0, text_on_accent, sizeof text_on_accent);
 
+    int ht = clamp_transparency(app->header_transparency);
+    bool glass = app->glass && ht > 0;
+    double ga = (100.0 - (double)ht) / 100.0;
+    char hdr_top[48], hdr_bot[48], hdr_bg[48];
+    hex_rgba(t->panel, ga, hdr_top, sizeof hdr_top);
+    hex_rgba(t->bg, ga, hdr_bot, sizeof hdr_bot);
+    hex_rgba(t->panel, ga, hdr_bg, sizeof hdr_bg);
+
     GString *s = g_string_new(NULL);
-    g_string_append_printf(s,
-        "window.disk-window { background-color: %s; color: %s; }\n", t->bg,
-        t->text);
-    g_string_append_printf(s,
-        "headerbar.disk-header { background-image: linear-gradient(to bottom, %s, %s);"
-        " background-color: %s; color: %s; border-bottom: 1px solid %s;"
-        " box-shadow: none; min-height: 52px; padding: 0 8px; }\n",
-        t->panel, t->bg, t->panel, t->text, border_soft);
+    if (glass) {
+        g_string_append_printf(s,
+            "window.disk-window, window.disk-window > box,"
+            " .disk-result { background-color: transparent; color: %s; }\n",
+            t->text);
+    } else {
+        g_string_append_printf(s,
+            "window.disk-window { background-color: %s; color: %s; }\n",
+            t->bg, t->text);
+    }
+    if (glass) {
+        g_string_append_printf(s,
+            "headerbar.disk-header { background-image: linear-gradient(to bottom, %s, %s);"
+            " background-color: %s; color: %s; border-bottom: 1px solid %s;"
+            " box-shadow: none; min-height: 52px; padding: 0 8px; }\n",
+            hdr_top, hdr_bot, hdr_bg, t->text, border_soft);
+    } else {
+        g_string_append_printf(s,
+            "headerbar.disk-header { background-image: linear-gradient(to bottom, %s, %s);"
+            " background-color: %s; color: %s; border-bottom: 1px solid %s;"
+            " box-shadow: none; min-height: 52px; padding: 0 8px; }\n",
+            t->panel, t->bg, t->panel, t->text, border_soft);
+    }
     g_string_append_printf(s,
         "headerbar.disk-header windowcontrols button { background: none;"
         " border: none; box-shadow: none; min-height: 0; min-width: 0;"
@@ -633,8 +782,9 @@ static void apply_theme_css(App *app) {
         ".disk-hud { background-color: %s; border-bottom: 1px solid %s; }\n"
         "scrolledwindow.disk-crumbs-scroll, scrolledwindow.disk-crumbs-scroll viewport,"
         " .disk-crumbs { background-color: transparent; border: none; }\n"
-        ".disk-crumbs { padding: 2px 4px; }\n",
-        t->panel, border_soft);
+        ".disk-crumbs { padding: 2px 4px; }\n"
+        ".disk-body { background-color: %s; padding: 10px 10px 8px 10px; }\n",
+        glass ? hdr_bg : t->panel, border_soft, t->bg);
     g_string_append_printf(s,
         "button.disk-crumb { background-image: none; background-color: transparent;"
         " color: %s; border: 1px solid transparent; border-radius: 7px;"
@@ -725,6 +875,9 @@ static void apply_theme_css(App *app) {
     (void)text_soft;
     (void)bg_faint;
 
+    const char *dump_path = getenv("ATLAS_DISK_DUMP_CSS");
+    if (dump_path && dump_path[0])
+        disk_write_atomic(dump_path, s->str, s->len, NULL, 0);
     if (!app->css) {
         app->css = gtk_css_provider_new();
         gtk_style_context_add_provider_for_screen(
@@ -738,6 +891,7 @@ static void apply_theme_css(App *app) {
         if (err) g_error_free(err);
     }
     g_string_free(s, TRUE);
+    update_blur_region(app);
 }
 
 static gboolean draw_logo_cb(GtkWidget *w, cairo_t *cr, gpointer data) {
@@ -2363,6 +2517,26 @@ static void theme_clicked(GtkButton *btn, gpointer data) {
     set_theme(app, idx);
 }
 
+static void trans_changed_cb(GtkRange *range, gpointer data) {
+    App *app = data;
+    app->header_transparency =
+        clamp_transparency((int)(gtk_range_get_value(range) + 0.5));
+    if (app->prefs_trans_value) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%d%%", app->header_transparency);
+        gtk_label_set_text(GTK_LABEL(app->prefs_trans_value), buf);
+    }
+    apply_theme_css(app);
+    save_config(app);
+}
+
+static void blur_toggled_cb(GtkToggleButton *btn, gpointer data) {
+    App *app = data;
+    app->header_blur = gtk_toggle_button_get_active(btn);
+    apply_theme_css(app);
+    save_config(app);
+}
+
 static GtkWidget *build_prefs_popover(App *app) {
     GtkWidget *pop = gtk_popover_new(NULL);
     add_class(pop, "disk-pop");
@@ -2408,6 +2582,55 @@ static GtkWidget *build_prefs_popover(App *app) {
                                  app->show_panel);
     gtk_box_pack_start(GTK_BOX(box), app->panel_check, FALSE, FALSE, 0);
 
+    GtkWidget *gtitle = gtk_label_new("HEADER GLASS");
+    gtk_label_set_xalign(GTK_LABEL(gtitle), 0.0f);
+    add_class(gtitle, "disk-home-section");
+    gtk_box_pack_start(GTK_BOX(box), gtitle, FALSE, FALSE, 0);
+
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    app->prefs_trans_scale = gtk_scale_new_with_range(
+        GTK_ORIENTATION_HORIZONTAL, 0, 80, 5);
+    gtk_scale_set_draw_value(GTK_SCALE(app->prefs_trans_scale), FALSE);
+    gtk_range_set_value(GTK_RANGE(app->prefs_trans_scale),
+                        clamp_transparency(app->header_transparency));
+    gtk_widget_set_hexpand(app->prefs_trans_scale, TRUE);
+    gtk_widget_set_valign(app->prefs_trans_scale, GTK_ALIGN_CENTER);
+    g_signal_connect(app->prefs_trans_scale, "value-changed",
+                     G_CALLBACK(trans_changed_cb), app);
+    gtk_box_pack_start(GTK_BOX(row), app->prefs_trans_scale, TRUE, TRUE, 0);
+    app->prefs_trans_value = gtk_label_new("");
+    {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%d%%",
+                 clamp_transparency(app->header_transparency));
+        gtk_label_set_text(GTK_LABEL(app->prefs_trans_value), buf);
+    }
+    gtk_label_set_width_chars(GTK_LABEL(app->prefs_trans_value), 4);
+    gtk_label_set_xalign(GTK_LABEL(app->prefs_trans_value), 1.0f);
+    add_class(app->prefs_trans_value, "disk-pop-dim");
+    gtk_box_pack_start(GTK_BOX(row), app->prefs_trans_value, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+
+    app->prefs_blur_check =
+        gtk_check_button_new_with_label("Blur behind header bars");
+    g_signal_connect(app->prefs_blur_check, "toggled",
+                     G_CALLBACK(blur_toggled_cb), app);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->prefs_blur_check),
+                                 app->header_blur);
+    gtk_box_pack_start(GTK_BOX(box), app->prefs_blur_check, FALSE, FALSE, 0);
+
+    GtkWidget *glass_note = gtk_label_new(
+        "Only the title bar and HUD strip turn translucent; the treemap, "
+        "largest-items panel, home page and status bar stay solid. Without "
+        "a compositor, panels stay opaque.");
+    gtk_label_set_line_wrap(GTK_LABEL(glass_note), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(glass_note),
+                                 PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(glass_note), 38);
+    gtk_label_set_xalign(GTK_LABEL(glass_note), 0.0f);
+    add_class(glass_note, "disk-pop-dim");
+    gtk_box_pack_start(GTK_BOX(box), glass_note, FALSE, FALSE, 0);
+
     GtkWidget *hint = gtk_label_new(
         "F9 toggles the panel · Ctrl+T opens this folder in ATLAS Terminal");
     gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
@@ -2438,6 +2661,28 @@ static void prefs_clicked(GtkButton *btn, gpointer data) {
                                  app->show_panel);
     g_signal_handlers_unblock_by_func(app->panel_check,
                                       G_CALLBACK(panel_toggled_cb), app);
+    if (app->prefs_trans_scale) {
+        g_signal_handlers_block_by_func(app->prefs_trans_scale,
+                                        G_CALLBACK(trans_changed_cb), app);
+        gtk_range_set_value(GTK_RANGE(app->prefs_trans_scale),
+                            clamp_transparency(app->header_transparency));
+        g_signal_handlers_unblock_by_func(app->prefs_trans_scale,
+                                          G_CALLBACK(trans_changed_cb), app);
+    }
+    if (app->prefs_trans_value) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%d%%",
+                 clamp_transparency(app->header_transparency));
+        gtk_label_set_text(GTK_LABEL(app->prefs_trans_value), buf);
+    }
+    if (app->prefs_blur_check) {
+        g_signal_handlers_block_by_func(app->prefs_blur_check,
+                                        G_CALLBACK(blur_toggled_cb), app);
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->prefs_blur_check),
+                                     app->header_blur);
+        g_signal_handlers_unblock_by_func(app->prefs_blur_check,
+                                          G_CALLBACK(blur_toggled_cb), app);
+    }
     gtk_popover_set_relative_to(GTK_POPOVER(pop), GTK_WIDGET(btn));
     gtk_popover_popup(GTK_POPOVER(pop));
 }
@@ -2939,6 +3184,20 @@ int disk_ui_run(const char *path) {
                                             icon_cache_free);
 
     app->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    {
+        GdkScreen *scr = gtk_widget_get_screen(app->window);
+        GdkVisual *rgba = scr ? gdk_screen_get_rgba_visual(scr) : NULL;
+        const char *force = getenv("ATLAS_DISK_GLASS");
+        bool force_glass = force && force[0] == '1';
+        bool composited = scr && rgba && gdk_screen_is_composited(scr);
+        app->glass = (composited != 0) || force_glass;
+        if (app->glass && rgba) {
+            gtk_widget_set_visual(app->window, rgba);
+            gtk_widget_set_app_paintable(app->window, TRUE);
+        }
+    }
+    g_signal_connect(app->window, "size-allocate",
+                     G_CALLBACK(on_window_size_allocate), app);
     gtk_window_set_default_size(GTK_WINDOW(app->window), 1200, 780);
     gtk_window_set_title(GTK_WINDOW(app->window), "Quasar");
     gtk_window_set_icon_name(GTK_WINDOW(app->window), "atlas-disk");
@@ -3044,8 +3303,10 @@ int disk_ui_run(const char *path) {
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     app->result_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    add_class(app->result_page, "disk-result");
     GtkWidget *topwrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     add_class(topwrap, "disk-hud");
+    app->hud = topwrap;
 
     app->crumb_scroll = gtk_scrolled_window_new(NULL, NULL);
     add_class(app->crumb_scroll, "disk-crumbs-scroll");
@@ -3098,10 +3359,8 @@ int disk_ui_run(const char *path) {
     gtk_box_pack_start(GTK_BOX(app->result_page), topwrap, FALSE, FALSE, 0);
 
     GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_set_margin_start(body, 10);
-    gtk_widget_set_margin_end(body, 10);
-    gtk_widget_set_margin_top(body, 10);
-    gtk_widget_set_margin_bottom(body, 8);
+    add_class(body, "disk-body");
+    app->body = body;
     gtk_widget_set_vexpand(body, TRUE);
 
     app->area = gtk_drawing_area_new();
@@ -3137,6 +3396,8 @@ int disk_ui_run(const char *path) {
     gtk_box_pack_start(GTK_BOX(app->result_page), body, TRUE, TRUE, 0);
 
     app->content = gtk_stack_new();
+    g_signal_connect(app->content, "notify::visible-child",
+                     G_CALLBACK(on_visible_child_notify), app);
     gtk_stack_set_transition_type(GTK_STACK(app->content),
                                   GTK_STACK_TRANSITION_TYPE_NONE);
     gtk_stack_set_homogeneous(GTK_STACK(app->content), FALSE);
