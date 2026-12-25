@@ -27,8 +27,8 @@ Cairo renderer are its own, in a few thousand lines of readable C.
   cancellation; Rescan or F5 starts a fresh scan, and the previous result
   stays visible until the new one finishes.
 - **Constellation-aware** — publishes a contract-v1 `status.json`, shows
-  sibling ATLAS nodes (Terminal, ATEX, AT-Find, Edit) passively from their
-  status files, and has `--status`/`--mesh` CLI views.
+  sibling ATLAS nodes (Terminal, ATEX, AT-Find, Edit, Monitor) passively from
+  their status files, and has `--status`/`--mesh` CLI views.
 - **Safe by default** — validated JSON output (invalid UTF-8 escaped), bounded
   reads of sibling status files, atomic state writes, and unreadable
   subtrees/stat failures recorded as error counts instead of aborting a scan.
@@ -95,8 +95,9 @@ atomically (`ATLAS_CACHE_DIR`, else `XDG_CACHE_HOME`, else `~/.cache`):
 `state` is `scanning` while a scan runs and `idle` when it finishes; live
 progress is written at most four times a second. The file is removed on exit,
 and `--status --json` prints it (or a `present:false` object). `--mesh` reads
-sibling status files for ATLAS Terminal, ATEX, AT-Find and ATLAS Edit at
-startup/focus only — dead pids, malformed JSON and wrong node ids fail closed.
+sibling status files for ATLAS Terminal, ATEX, AT-Find, ATLAS Edit and ATLAS
+Monitor at startup/focus only — dead pids, malformed JSON and wrong node ids
+fail closed.
 
 ## Limitations in 0.1.0
 

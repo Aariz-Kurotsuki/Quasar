@@ -12,6 +12,7 @@ typedef enum {
     DISK_MESH_ATEX,
     DISK_MESH_ATFIND,
     DISK_MESH_EDIT,
+    DISK_MESH_MONITOR,
     DISK_MESH_COUNT
 } DiskMeshKind;
 
@@ -24,6 +25,9 @@ typedef struct {
     char theme[32];
     char branch[128];
     char lang[32];
+    char state[16];
+    double cpu;
+    double mem_pct;
     unsigned long long entries;
 } DiskMeshNode;
 

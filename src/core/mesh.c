@@ -17,9 +17,9 @@
 #define DISK_MESH_PATH_MAX 1024
 
 static const char *const node_ids[DISK_MESH_COUNT] = {
-    "atlas-terminal", "atex", "atfind", "atlas-edit"};
+    "atlas-terminal", "atex", "atfind", "atlas-edit", "atlas-monitor"};
 static const char *const node_labels[DISK_MESH_COUNT] = {
-    "Terminal", "ATEX", "AT-Find", "Edit"};
+    "Terminal", "ATEX", "AT-Find", "Edit", "Monitor"};
 
 const char *disk_mesh_node_id(DiskMeshKind kind) {
     if (kind < 0 || kind >= DISK_MESH_COUNT) return "";
@@ -71,6 +71,16 @@ static bool parse_json_ull(const char *tok, unsigned long long *out) {
     errno = 0;
     unsigned long long v = strtoull(tok, &end, 10);
     if (errno || !end || *end) return false;
+    *out = v;
+    return true;
+}
+
+static bool parse_json_pct(const char *tok, double *out) {
+    if (!tok || !tok[0]) return false;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(tok, &end);
+    if (errno || !end || *end || !(v >= 0.0) || v > 100.0) return false;
     *out = v;
     return true;
 }
@@ -141,6 +151,18 @@ static void mesh_load_node(DiskMeshNode *n, const char *cache_root,
         disk_json_get_field(data, "path", n->path, sizeof n->path);
         disk_json_get_field(data, "lang", n->lang, sizeof n->lang);
         disk_json_get_field(data, "theme", n->theme, sizeof n->theme);
+    } else if (kind == DISK_MESH_MONITOR) {
+        snprintf(n->state, sizeof n->state, "live");
+        if (disk_json_get_field(data, "state", tok, sizeof tok)) {
+            if (strcmp(tok, "paused") == 0)
+                snprintf(n->state, sizeof n->state, "paused");
+            else if (strcmp(tok, "live") == 0)
+                snprintf(n->state, sizeof n->state, "live");
+        }
+        if (disk_json_get_field(data, "cpu", tok, sizeof tok))
+            parse_json_pct(tok, &n->cpu);
+        if (disk_json_get_field(data, "mem_pct", tok, sizeof tok))
+            parse_json_pct(tok, &n->mem_pct);
     }
     free(data);
 }
@@ -231,6 +253,11 @@ char *disk_mesh_summary(const DiskMesh *mesh) {
             const char *base = n->path[0] ? strrchr(n->path, '/') : NULL;
             base = base && base[1] ? base + 1 : n->path;
             fprintf(f, "Edit %s", base[0] ? base : "idle");
+        } else if (k == DISK_MESH_MONITOR) {
+            if (strcmp(n->state, "paused") == 0)
+                fputs("Monitor paused", f);
+            else
+                fprintf(f, "Monitor %.0f%% CPU", n->cpu);
         }
     }
     if (fclose(f) != 0) {
@@ -275,6 +302,10 @@ char *disk_mesh_details(const DiskMesh *mesh) {
             if (n->lang[0]) fprintf(f, " (%s)", n->lang);
             if (n->theme[0]) fprintf(f, ", theme %s", n->theme);
             if (n->version[0]) fprintf(f, " v%s", n->version);
+        } else if (k == DISK_MESH_MONITOR) {
+            fprintf(f, "ATLAS Monitor — %.1f%% CPU, %.1f%% memory, %s",
+                    n->cpu, n->mem_pct, n->state[0] ? n->state : "live");
+            if (n->version[0]) fprintf(f, " (v%s)", n->version);
         }
         fputc('\n', f);
     }
@@ -333,6 +364,10 @@ char *disk_mesh_json(const DiskMesh *mesh) {
             disk_json_string(f, n->lang);
             fputs(",\"theme\":", f);
             disk_json_string(f, n->theme);
+        } else if (k == DISK_MESH_MONITOR) {
+            fprintf(f, ",\"cpu\":%.2f,\"mem_pct\":%.2f,\"state\":", n->cpu,
+                    n->mem_pct);
+            disk_json_string(f, n->state[0] ? n->state : "live");
         }
         fputc('}', f);
     }
@@ -373,6 +408,9 @@ int disk_mesh_print(bool json) {
                 if (n->path[0]) printf("\tpath=%s", n->path);
                 if (n->lang[0]) printf("\tlang=%s", n->lang);
                 if (n->theme[0]) printf("\ttheme=%s", n->theme);
+            } else if (k == DISK_MESH_MONITOR) {
+                printf("\tcpu=%.2f\tmem_pct=%.2f", n->cpu, n->mem_pct);
+                if (n->state[0]) printf("\tstate=%s", n->state);
             }
         }
         putchar('\n');

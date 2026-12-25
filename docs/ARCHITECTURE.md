@@ -44,8 +44,9 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
   and writes it atomically to `<cache>/atlas-disk/status.json`; removes it on
   exit; `--status` prints the stored file or a `present:false` object.
 - **`mesh.c` / `mesh.h`** — passive, read-only reader for sibling contract-v1
-  status files (`atlas-terminal`, `atex`, `atfind`, `atlas-edit`) under the
-  cache root. Reads are bounded to 64 KiB, parse through `json.c`, require a
+  status files (`atlas-terminal`, `atex`, `atfind`, `atlas-edit`,
+  `atlas-monitor`) under the cache root. Reads are bounded to 64 KiB, parse
+  through `json.c`, require a
   matching `node` id and `present:true`, and treat dead pids as absent
   (AT-Find is allowed to have no pid). Produces a compact statusline summary,
   multiline details, structured JSON and the `--mesh` text output. Nothing is

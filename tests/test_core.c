@@ -676,6 +676,17 @@ static void test_mesh(const char *base) {
     check(write_text(atex, "{\"node\":\"atex\",\"present\":true} trailing"),
           "mesh write malformed atex status");
 
+    char mon[PATH_MAX];
+    join(d, sizeof d, cache, "atlas-monitor");
+    disk_mkdir_p(d, 0700);
+    join(mon, sizeof mon, d, "status.json");
+    snprintf(body, sizeof body,
+             "{\"node\":\"atlas-monitor\",\"contract\":1,\"version\":\"0.1.0\","
+             "\"present\":true,\"pid\":%ld,\"state\":\"live\",\"cpu\":12.5,"
+             "\"mem_pct\":31.8}\n",
+             (long)getpid());
+    check(write_text(mon, body), "mesh write monitor status");
+
     disk_mesh_load(&mesh);
     check(mesh.node[DISK_MESH_TERMINAL].present, "mesh terminal present");
     check(strcmp(mesh.node[DISK_MESH_TERMINAL].path, "/home/tester/project") == 0,
@@ -684,15 +695,27 @@ static void test_mesh(const char *base) {
     check(mesh.node[DISK_MESH_ATFIND].entries == 12345, "mesh atfind entries");
     check(!mesh.node[DISK_MESH_EDIT].present, "mesh dead pid is absent");
     check(!mesh.node[DISK_MESH_ATEX].present, "mesh malformed json absent");
+    check(mesh.node[DISK_MESH_MONITOR].present, "mesh monitor present");
+    check(strcmp(mesh.node[DISK_MESH_MONITOR].state, "live") == 0,
+          "mesh monitor state");
+    check(mesh.node[DISK_MESH_MONITOR].cpu > 12.49 &&
+              mesh.node[DISK_MESH_MONITOR].cpu < 12.51,
+          "mesh monitor cpu");
+    check(mesh.node[DISK_MESH_MONITOR].mem_pct > 31.79 &&
+              mesh.node[DISK_MESH_MONITOR].mem_pct < 31.81,
+          "mesh monitor memory");
 
     char *summary = disk_mesh_summary(&mesh);
     check(summary && strstr(summary, "Terminal") != NULL &&
-              strstr(summary, "AT-Find") != NULL,
+              strstr(summary, "AT-Find") != NULL &&
+              strstr(summary, "Monitor 12% CPU") != NULL,
           "mesh summary content");
     free(summary);
     char *details = disk_mesh_details(&mesh);
     check(details && strstr(details, "ATLAS Terminal") != NULL &&
-              strstr(details, "AT-Find") != NULL,
+              strstr(details, "AT-Find") != NULL &&
+              strstr(details, "ATLAS Monitor — 12.5% CPU, 31.8% memory, live") !=
+                  NULL,
           "mesh details content");
     free(details);
     char *json = disk_mesh_json(&mesh);
@@ -710,6 +733,45 @@ static void test_mesh(const char *base) {
               "mesh json contract field");
         free(json);
     }
+    check(strcmp(disk_mesh_node_id(DISK_MESH_MONITOR), "atlas-monitor") == 0,
+          "mesh monitor node id");
+    check(strcmp(disk_mesh_node_label(DISK_MESH_MONITOR), "Monitor") == 0,
+          "mesh monitor node label");
+    /* Invalid or negative percentages decode as zero; paused is kept. */
+    snprintf(body, sizeof body,
+             "{\"node\":\"atlas-monitor\",\"present\":true,"
+             "\"pid\":%ld,\"state\":\"paused\",\"cpu\":-4,"
+             "\"mem_pct\":999}\n",
+             (long)getpid());
+    check(write_text(mon, body), "mesh write paused monitor status");
+    disk_mesh_load_root(&mesh, cache);
+    check(mesh.node[DISK_MESH_MONITOR].present &&
+              strcmp(mesh.node[DISK_MESH_MONITOR].state, "paused") == 0,
+          "mesh monitor paused state");
+    check(mesh.node[DISK_MESH_MONITOR].cpu == 0.0 &&
+              mesh.node[DISK_MESH_MONITOR].mem_pct == 0.0,
+          "mesh monitor invalid percentages zero");
+    summary = disk_mesh_summary(&mesh);
+    check(summary && strstr(summary, "Monitor paused") != NULL,
+          "mesh paused monitor summary");
+    free(summary);
+    char *mjson = disk_mesh_json(&mesh);
+    check(mjson && strstr(mjson, "\"atlas-monitor\":{\"present\":true") != NULL &&
+              strstr(mjson, "\"state\":\"paused\"") != NULL,
+          "mesh monitor json");
+    free(mjson);
+    check(write_text(mon,
+                     "{\"node\":\"atlas-monitor\",\"present\":true,"
+                     "\"pid\":99999999}\n"),
+          "mesh overwrite with dead monitor");
+    disk_mesh_load_root(&mesh, cache);
+    check(!mesh.node[DISK_MESH_MONITOR].present,
+          "mesh dead monitor pid absent");
+    check(write_text(mon, "{\"node\":\"atlas-monitor\",\"present\":true}\n"),
+          "mesh overwrite with pidless monitor");
+    disk_mesh_load_root(&mesh, cache);
+    check(!mesh.node[DISK_MESH_MONITOR].present,
+          "mesh pidless monitor absent");
     check(strcmp(disk_mesh_node_id(DISK_MESH_ATFIND), "atfind") == 0,
           "mesh node id");
     check(strcmp(disk_mesh_node_label(DISK_MESH_ATFIND), "AT-Find") == 0,
