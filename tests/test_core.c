@@ -517,6 +517,65 @@ static void test_treemap(void) {
     disk_node_free(root2);
 }
 
+static void test_extras(const char *base) {
+    /* Top items: best-first over the subtree, skipping OTHER aggregates and
+     * ordering by weight descending with name order on ties. */
+    DiskNode *root = disk_node_new("root", DISK_NODE_DIR);
+    DiskNode *dir = disk_node_new("a", DISK_NODE_DIR);
+    DiskNode *a1 = disk_node_new("a1", DISK_NODE_FILE);
+    DiskNode *a2 = disk_node_new("a2", DISK_NODE_FILE);
+    DiskNode *b = disk_node_new("b", DISK_NODE_FILE);
+    DiskNode *c = disk_node_new("c", DISK_NODE_FILE);
+    DiskNode *other = disk_node_new("other files (9)", DISK_NODE_OTHER);
+    a1->disk = 30; a1->size = 4; a1->files = 1;
+    a2->disk = 20; a2->size = 6; a2->files = 1;
+    b->disk = 30; b->size = 40; b->files = 1;
+    c->disk = 20; c->size = 50; c->files = 1;
+    other->disk = 500; other->size = 500; other->files = 9;
+    disk_node_add_child(dir, a1);
+    disk_node_add_child(dir, a2);
+    disk_node_add_child(root, b);
+    disk_node_add_child(root, c);
+    disk_node_add_child(root, dir);
+    disk_node_add_child(root, other);
+
+    const DiskNode *top[8];
+    size_t n = disk_collect_top(root, true, 8, top);
+    check(n == 5, "top items count excludes OTHER");
+    check(n == 5 && top[0] == dir, "top items starts with largest dir");
+    check(n == 5 && top[1] == a1 && top[2] == b,
+          "top items tie-break by name");
+    check(n == 5 && top[3] == a2 && top[4] == c,
+          "top items includes nested files in order");
+    bool has_other = false;
+    for (size_t i = 0; i < n; i++)
+        if (top[i]->kind == DISK_NODE_OTHER) has_other = true;
+    check(!has_other, "top items never contains OTHER");
+    n = disk_collect_top(root, true, 2, top);
+    check(n == 2 && top[0] == dir && top[1] == a1,
+          "top items honours max");
+    n = disk_collect_top(root, false, 8, top);
+    check(n == 5 && top[0] == c && top[1] == b && top[2] == dir,
+          "top items apparent weights");
+    check(disk_collect_top(root, true, 0, top) == 0, "top items max 0");
+    check(disk_collect_top(NULL, true, 8, top) == 0, "top items NULL root");
+    check(disk_collect_top(root, true, 8, NULL) == 0, "top items NULL out");
+    DiskNode *empty = disk_node_new("empty", DISK_NODE_DIR);
+    check(disk_collect_top(empty, true, 8, top) == 0, "top items empty root");
+    disk_node_free(empty);
+    disk_node_free(root);
+
+    /* Filesystem usage helper. */
+    DiskFsInfo fs;
+    disk_fs_info(base, &fs);
+    check(fs.ok && fs.total > 0, "fs info reports total");
+    check(fs.used <= fs.total && fs.avail <= fs.total, "fs info sane ranges");
+    disk_fs_info(NULL, &fs);
+    check(!fs.ok && fs.total == 0, "fs info NULL path");
+    disk_fs_info("/definitely/not/here/atlas-disk", &fs);
+    check(!fs.ok, "fs info missing path");
+}
+
 static void test_report(const char *base) {
     char root[PATH_MAX];
     join(root, sizeof root, base, "tree");
@@ -550,7 +609,7 @@ static void test_report(const char *base) {
                   strcmp(out, "true") == 0,
               "report json present");
 #ifndef DISK_VERSION
-#define DISK_VERSION "0.2.0"
+#define DISK_VERSION "0.3.0"
 #endif
         check(disk_json_get_field(buf, "version", out, sizeof out) &&
                   strcmp(out, DISK_VERSION) == 0,
@@ -800,6 +859,7 @@ int main(void) {
     test_json();
     test_scan(base);
     test_treemap();
+    test_extras(base);
     test_report(base);
     test_status(base);
     test_mesh(base);

@@ -20,11 +20,20 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
   descending (apparent size and name break ties). `DiskProgress` carries a
   mutex-protected snapshot plus a `volatile sig_atomic_t` cancel flag and an
   atomically replaced current-path buffer for the progress bar/status.
+  `disk_collect_top(node, use_disk, max, out)` selects the largest `max`
+  non-aggregate entries in a subtree (skipping the view itself, `OTHER` nodes
+  and zero weights) with a bounded best-first frontier heap ordered by weight
+  descending then name; a popped directory pushes its children, and the final
+  result is sorted with the same ordering. Allocation failure returns what
+  fits (or 0) without modifying the tree.
 - **`util.c` / `util.h`** — byte/number formatting, strict UTF-8 validation
   and safe output (`disk_write_utf8`, `disk_json_string` with `\ufffd` for
   invalid bytes), bounded small-file reads (reject non-regular files, >max,
   NUL bytes), `disk_mkdir_p` and `disk_write_atomic` (temp file + fchmod +
-  fsync + rename, preserving existing mode).
+  fsync + rename, preserving existing mode). `disk_fs_info(path, out)` fills
+  a `DiskFsInfo` from `statvfs` (block size fallback when `f_frsize` is 0,
+  saturating total/free/available math, `used = total - free`, `avail` capped
+  at `total`); any failure leaves `ok = false` and zeroed fields.
 - **`json.c` / `json.h`** — shared flat-object JSON field extraction:
   validates the whole document (strings decoded, nested values skipped with a
   depth limit, trailing garbage rejected), with an exact/truncation
@@ -54,9 +63,15 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
 
 ## UI (`src/ui/disk_ui.c`)
 
-- A `GtkWindow` with a header bar (Back, Up, custom path/name title,
-  Allocated/Apparent toggle, Rescan), a `GtkDrawingArea` treemap and a bottom
-  bar with an ellipsized status/hover label and pulsing progress bar.
+- **Shell** — a `GtkWindow` with a custom `GtkHeaderBar`: Back and Up icon
+  buttons, a Cairo treemap-style logo mark with "ATLAS Disk" and the current
+  folder name, a centred `TREEMAP` pill, and right-side icon buttons for
+  Settings, Terminal, Rescan and the Allocated/Apparent toggle. Below it sit a
+  horizontally scrolled breadcrumb strip, six HUD tiles (On disk, Apparent,
+  Files, Folders, Errors, Scan time) and a Cairo volume meter; the body is a
+  treemap drawing area beside the optional largest-items panel. A bottom
+  status bar keeps the hover/folder readout, keyboard hints and the scan
+  progress bar.
 - **Scanning** — `start_scan` allocates a `ScanJob` (its own path copy,
   `DiskProgress` and result slot) and runs `disk_scan` on a detached pthread.
   The worker schedules `scan_done_idle` with `g_idle_add` and never touches
@@ -67,23 +82,50 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
   status at most every 250 ms. Completion replaces the tree, resets zoom
   history, writes `state:"idle"` status and chooses allocated weight unless
   the tree has no allocated bytes.
-- **Rendering** — `draw_cb` rebuilds the layout when size, view or weight mode
-  changes, then paints each rectangle with an HSL colour derived from an FNV
-  hash of its name and its depth, a thin dark border, a clipped Pango name
-  label (plus size on large tiles) and a white outline around the hovered
-  rectangle. The root rectangle supplies the dark canvas background.
-- **Interaction** — motion picks the deepest rectangle under the pointer and
-  updates the bottom label; click zooms to the clicked directory (or the
-  parent of a clicked file), pushing the previous view onto a heap history
-  array; Back/Up/Backspace/Esc/Alt+Left and mouse back navigate; the toggle
-  re-weights the layout; Rescan/F5 restarts the scan; Terminal/Ctrl+T resolves
-  the current directory with `disk_node_path`, looks up `atlas-terminal` with
-  `g_find_program_in_path`, and spawns it through `g_spawn_async` with the
-  folder as working directory (GError or a missing program produces a modal
-  error dialog; the action is ignored while a scan job is running);
-  q/Ctrl+Q closes.
+- **Rendering** — the treemap is drawn inside a rounded card with a small
+  inset; `ensure_layout` rebuilds the core layout only when the widget size,
+  current node or weight mode changes. Tiles get a rounded accent-tinted or
+  monochrome gradient derived from the active theme, depth and an FNV hash of
+  the name; aggregated `other files` tiles receive a clipped diagonal hatch;
+  large tiles show a clipped Pango name and size/share label. Selection and
+  hover outlines use the accent colour. The largest-items panel is a Cairo
+  drawing area with up to 12 rows (icon, name, size, share bar, type and
+  percentage), and the volume meter paints filesystem usage with the tree's
+  scanned share overlaid. The hover card is drawn over the treemap near the
+  pointer, clamped to the widget bounds.
+- **Icons, cursors and hover** — nodes map to symbolic icon-theme names
+  (folder, image, video, audio, package, generic text) loaded with
+  `gtk_icon_info_load_symbolic` and recoloured per theme into a hash cache
+  keyed by name/size/colour; missing icons fall back to small vector shapes.
+  The cache skips sentinel entries on destroy to avoid unref'ing a non-object.
+  A pointer cursor is applied while hovering interactive tiles or panel rows.
+  Hover state is shared between the treemap and panel so each cross-highlights
+  the other; the bottom status line reflects the hovered node or the current
+  folder.
+- **Themes and settings** — an eight-entry static theme table (Black, White
+  and four accent variants each) is turned into a single CSS provider for the
+  window, header, buttons, breadcrumbs, HUD tiles, status bar, popover, menus
+  and tooltips. `apply_theme_css` also clears the icon cache so icons are
+  recoloured. The Settings popover is built at startup and anchored to its
+  button; it lists theme buttons (active one highlighted), a panel checkbox
+  and shortcut hints. Theme and panel choices are loaded from and saved to
+  `$XDG_CONFIG_HOME/atlas-disk/disk.conf` with fallbacks for legacy ids.
+- **Interaction** — motion picks the deepest rectangle under the pointer
+  (accounting for the card inset) for the hover card/status line; click zooms
+  to the clicked directory or the parent of a clicked file, pushing the
+  previous view onto a heap history array; the panel rows do the same for
+  top items. Breadcrumb buttons rebuild from the current node's ancestor chain
+  and scroll to the newest crumb. Back/Up/Home/Backspace/Esc/Alt+Left and
+  mouse back navigate; the toggle re-weights the layout; Rescan/F5/`r`
+  restarts the scan; F9 or the Settings checkbox toggles the panel;
+  Terminal/Ctrl+T resolves the current directory with `disk_node_path`, looks
+  up `atlas-terminal` with `g_find_program_in_path` and spawns it through
+  `g_spawn_async` with the folder as working directory (GError or a missing
+  program produces a modal error dialog; the action is ignored while a scan
+  job is running); q/Ctrl+Q closes.
 - **Shutdown** — cancels any running scan, removes the status timer, frees
-  layout/tree/history and deletes `status.json` before quitting the GTK loop.
+  layout/tree/history/crumb array/hover path, destroys the icon cache, drops
+  cached cursors and deletes `status.json` before quitting the GTK loop.
 
 ## Tests
 
@@ -92,5 +134,7 @@ UTF-8/JSON escaping, bounded reads and atomic writes/mode preservation, JSON
 field parsing and malformed-input rejection, scanning (hardlinks, symlinks,
 top-file cap and `other files`, sorting, unreadable/missing/non-directory
 roots, cancellation), treemap partition/bounds/hit-testing and weight modes,
-text and JSON reports, status path/write/remove, and mesh parsing for present,
-no-pid, dead-pid and malformed nodes.
+largest-items selection (order, tie-breaks, apparent weights, max/NULL/empty
+cases), `statvfs` usage helper ranges and failures, text and JSON reports,
+status path/write/remove, and mesh parsing for present, no-pid, dead-pid and
+malformed nodes — 227 checks.

@@ -3,7 +3,7 @@
 A small, fast disk-usage treemap for the ATLAS desktop, written from scratch in
 C99 with only GTK3, Cairo and Pango for the window.
 
-![ATLAS Disk showing a coloured treemap with a hovered file and its path, sizes and share of the view](docs/atlas-disk.png)
+![ATLAS Disk showing the ATLAS header, HUD stat tiles, volume meter, mono treemap, largest-items panel and a hover card for a hovered file](docs/atlas-disk.png)
 
 ATLAS Disk does not call `du`, `find` or any desktop disk-analyzer library. The
 directory walker, hardlink table, JSON helper, squarified treemap layout and
@@ -11,18 +11,28 @@ Cairo renderer are its own, in a few thousand lines of readable C.
 
 ## What makes it different
 
+- **ATLAS-native window** — a custom header with a Cairo treemap logo, Back/Up,
+  Allocated/Apparent mode, Rescan, Terminal and Settings icon buttons, a
+  clickable breadcrumb strip, six HUD stat tiles and a volume-usage meter.
 - **Own scanner, no daemon** — a single event-driven UI process (or a
   one-shot CLI). Nothing is polled or left running in the background.
 - **Hardlink-safe accounting** — regular files with multiple links are counted
   once per scan by device/inode; symlinks are shown by link size and never
   followed below the root.
 - **Bounded memory on huge folders** — each directory keeps its 32 largest
-  files individually and folds the rest into a single `other files` tile, so a
-  folder with 100,000 files still renders in bounded memory.
-- **Interactive treemap** — squarified layout painted with Cairo, hover
-  details (path, on-disk and apparent size, file/dir counts, share of view),
-  click a folder or any file inside it to zoom, Back/Up history, and an
-  Allocated/Apparent toggle that re-weights the same tree.
+  files individually and folds the rest into a single `other files` tile (shown
+  with a quiet diagonal hatch), so a folder with 100,000 files still renders in
+  bounded memory.
+- **Interactive treemap** — squarified layout painted with Cairo gradient
+  tiles, a hover card (full path, on-disk and apparent size, file/dir counts,
+  share of view), click a folder or any file inside it to zoom, Back/Up/Home
+  history, and an Allocated/Apparent toggle that re-weights the same tree.
+- **Largest-items panel** — a live list of the 12 largest folders and files
+  across the current view with type icons, share bars, cross-highlighting on the
+  treemap and click-to-zoom; hide or show it with F9.
+- **Eight Black/White themes** — main surfaces stay pure black or white.
+  Accent variants (Blue, Gold, Rose on either canvas) tint only tiles, logo,
+  meter, selection and highlights; none of them colour the canvas or text.
 - **Responsive scans** — scanning runs in a worker thread with atomic
   cancellation; Rescan or F5 starts a fresh scan, and the previous result
   stays visible until the new one finishes.
@@ -72,20 +82,41 @@ allocated size. The JSON report contains `node`, `contract`, `version`,
 
 ### Treemap controls
 
-- **Hover** a tile to see its full path, sizes and share of the current view.
-- **Click** a tile to zoom to its folder (clicking a file zooms to the folder
-  that contains it).
+- **Hover** a tile to see its hover card and the status line with full path,
+  sizes, file/dir counts and share of the current view. Hovering a panel row
+  cross-highlights the matching tile and vice versa.
+- **Click** a tile or a panel row to zoom to its folder (clicking a file zooms
+  to the folder that contains it).
+- **Breadcrumbs** above the HUD jump straight to any ancestor inside the
+  scanned root.
 - **Back** / **Alt+Left** / mouse back button returns through zoom history;
   **Up** / **Backspace** / **Esc** goes to the parent folder inside the
-  scanned root.
+  scanned root; **Home** returns to the scanned root.
 - **Allocated / Apparent** switches the area weight between allocated blocks
   and apparent file size.
-- **Rescan** or **F5** rescans the same root (cancelling any scan in flight).
+- **Rescan** or **F5** (or `r`) rescans the same root, cancelling any scan in
+  flight.
+- **F9** shows or hides the largest-items panel.
 - **Terminal** or **Ctrl+T** opens the folder currently in view in ATLAS
   Terminal (spawned in that folder; a clear message appears if
   `atlas-terminal` is not installed). Nothing is spawned while a scan is
   running.
+- **Settings** (the gear button) opens the Appearance popover: pick one of the
+  eight themes or toggle the largest-items panel. Choices are saved to
+  `$XDG_CONFIG_HOME/atlas-disk/disk.conf` (else
+  `~/.config/atlas-disk/disk.conf`) as `theme=...` and `panel=0|1`.
 - **q** or **Ctrl+Q** closes the window.
+
+### Themes
+
+![ATLAS Disk in the White · Blue theme with the same hover card and accent-tinted tiles](docs/atlas-disk-white.png)
+
+`Black` and `White` keep the canvas, cards and tiles monochrome. `Black · Blue`,
+`Black · Gold`, `Black · Rose`, `White · Blue`, `White · Gold` and
+`White · Rose` use the same black or white surfaces and tint only tiles, logo,
+volume meter, share bars, selection outlines, active breadcrumb and hover
+details with the accent hue. Legacy ids (`ice`, `blue`, `aurora`, `gold`,
+`amber`, `rose`) are accepted when loading the config.
 
 ## Integration
 
@@ -95,7 +126,7 @@ ATLAS Disk is a node in the ATLAS constellation (contract v1).
 written atomically (`ATLAS_CACHE_DIR`, else `XDG_CACHE_HOME`, else `~/.cache`):
 
 ```json
-{"node":"atlas-disk","contract":1,"version":"0.2.0","present":true,"pid":1234,
+{"node":"atlas-disk","contract":1,"version":"0.3.0","present":true,"pid":1234,
  "updated":1700000000,"root":"/home/me/Projects","state":"idle","files":4510,
  "dirs":320,"disk":123456789,"size":98765432,"errors":0,"elapsed_ms":812}
 ```
@@ -116,7 +147,7 @@ atlas-disk --status --json   # {"node":"atlas-disk","contract":1,...,"present":t
 atlas-disk --mesh --json     # {"node":"atlas-disk",...,"mesh":{...}}
 ```
 
-## Limitations in 0.2.0
+## Limitations in 0.3.0
 
 - Directory apparent sizes include the directory entry's own `st_size`; the
   apparent sum therefore differs slightly from the sum of file sizes.
@@ -127,20 +158,30 @@ atlas-disk --mesh --json     # {"node":"atlas-disk",...,"mesh":{...}}
   mounts are not specially handled.
 - Only 32 files per directory are kept as individual tiles; the rest are
   aggregated, so a huge directory of equally sized files shows an `other
-  files` tile rather than every name.
+  files` tile rather than every name. The largest-items panel excludes those
+  aggregated groups and caps at 12 entries.
+- The volume meter uses `statvfs` on the filesystem containing the scanned
+  root; its scanned overlay is the whole tree total, so it can look smaller
+  than the filesystem "used" figure.
 - The scanner is single-threaded per scan and there is no filter/exclude
   pattern or deletion action yet.
 - Opening the current folder in ATLAS Terminal requires `atlas-terminal` in
   `PATH`; there are no other external actions (no file manager reveal or
   editor hand-off).
-- Tree depth is capped at 256 and layout rectangles at 40,000; deeper or
-  denser trees stop adding rectangles gracefully.
+- Theme selection is manual in Settings; there is no desktop-portal auto-theme
+  or per-monitor scaling preference, and the window is opaque (no backdrop
+  blur).
+- Tree depth is capped at 256 for scanning; layout depth is capped at 32 and
+  layout rectangles at 40,000, so deeper or denser trees stop adding
+  rectangles gracefully.
 
 ## Tests
 
-`make test` builds and runs the core self-tests without a display or GTK:
-formatting and UTF-8/JSON escaping, bounded file reads and atomic writes,
+`make test` builds and runs 227 core self-test checks without a display or
+GTK: formatting and UTF-8/JSON escaping, bounded file reads and atomic writes,
 JSON field parsing/rejection cases, scanning (hardlinks, symlinks, top-file
 cap, sorting, unreadable/missing roots, cancellation), treemap partition and
-hit testing, text/JSON reports, status publishing, and mesh parsing with
+hit testing, largest-items selection (best-first order, tie-breaks, apparent
+weights, limits and empty/NULL cases), filesystem usage (`statvfs` ranges and
+failure cases), text/JSON reports, status publishing, and mesh parsing with
 malformed/dead-pid/missing-pid cases.

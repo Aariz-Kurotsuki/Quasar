@@ -6,7 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
+#include <limits.h>
 
 static const char *const units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
 
@@ -377,4 +379,27 @@ int disk_write_atomic(const char *path, const char *data, size_t len,
     }
     free(tmp);
     return 0;
+}
+
+static unsigned long long sat_mul(unsigned long long a, unsigned long long b) {
+    if (a == 0 || b == 0) return 0;
+    if (a > ULLONG_MAX / b) return ULLONG_MAX;
+    return a * b;
+}
+
+void disk_fs_info(const char *path, DiskFsInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!path || !path[0]) return;
+    struct statvfs vfs;
+    if (statvfs(path, &vfs) != 0) return;
+    unsigned long long fr = vfs.f_frsize ? (unsigned long long)vfs.f_frsize
+                                          : (unsigned long long)vfs.f_bsize;
+    unsigned long long total = sat_mul((unsigned long long)vfs.f_blocks, fr);
+    unsigned long long freeb = sat_mul((unsigned long long)vfs.f_bfree, fr);
+    unsigned long long avail = sat_mul((unsigned long long)vfs.f_bavail, fr);
+    out->ok = true;
+    out->total = total;
+    out->used = total > freeb ? total - freeb : 0;
+    out->avail = avail > total ? total : avail;
 }

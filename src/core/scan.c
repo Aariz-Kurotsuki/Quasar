@@ -560,3 +560,113 @@ DiskNode *disk_scan(const char *root, DiskProgress *prog, char *err,
     }
     return tree;
 }
+
+typedef struct {
+    const DiskNode *node;
+    unsigned long long weight;
+} TopEntry;
+
+static int top_entry_cmp(const void *a, const void *b) {
+    const TopEntry *ea = a;
+    const TopEntry *eb = b;
+    if (ea->weight != eb->weight) return ea->weight > eb->weight ? -1 : 1;
+    const char *sa = ea->node->name ? ea->node->name : "";
+    const char *sb = eb->node->name ? eb->node->name : "";
+    return strcmp(sa, sb);
+}
+
+/* Max-heap helpers for the best-first frontier. */
+static void top_heap_push(TopEntry **heap, size_t *count, size_t *cap,
+                          TopEntry e) {
+    if (*count == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 32;
+        TopEntry *nh = realloc(*heap, ncap * sizeof *nh);
+        if (!nh) return;
+        *heap = nh;
+        *cap = ncap;
+    }
+    size_t i = (*count)++;
+    (*heap)[i] = e;
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        /* Higher weight first; ties pop the alphabetically earlier name. */
+        if ((*heap)[parent].weight > (*heap)[i].weight ||
+            ((*heap)[parent].weight == (*heap)[i].weight &&
+             strcmp((*heap)[parent].node->name ? (*heap)[parent].node->name : "",
+                    (*heap)[i].node->name ? (*heap)[i].node->name : "") <= 0))
+            break;
+        TopEntry tmp = (*heap)[parent];
+        (*heap)[parent] = (*heap)[i];
+        (*heap)[i] = tmp;
+        i = parent;
+    }
+}
+
+static TopEntry top_heap_pop(TopEntry *heap, size_t *count) {
+    TopEntry top = heap[0];
+    size_t n = --(*count);
+    if (n > 0) {
+        heap[0] = heap[n];
+        size_t i = 0;
+        for (;;) {
+            size_t l = i * 2 + 1, r = l + 1, best = i;
+            if (l < n &&
+                (heap[l].weight > heap[best].weight ||
+                 (heap[l].weight == heap[best].weight &&
+                  strcmp(heap[l].node->name ? heap[l].node->name : "",
+                         heap[best].node->name ? heap[best].node->name : "") <
+                      0)))
+                best = l;
+            if (r < n &&
+                (heap[r].weight > heap[best].weight ||
+                 (heap[r].weight == heap[best].weight &&
+                  strcmp(heap[r].node->name ? heap[r].node->name : "",
+                         heap[best].node->name ? heap[best].node->name : "") <
+                      0)))
+                best = r;
+            if (best == i) break;
+            TopEntry tmp = heap[best];
+            heap[best] = heap[i];
+            heap[i] = tmp;
+            i = best;
+        }
+    }
+    return top;
+}
+
+size_t disk_collect_top(const DiskNode *root, bool use_disk, size_t max,
+                        const DiskNode **out) {
+    if (!root || !out || max == 0) return 0;
+    TopEntry *heap = NULL;
+    size_t heap_n = 0, heap_cap = 0;
+    TopEntry *res = calloc(max, sizeof *res);
+    if (!res) return 0;
+    size_t nres = 0;
+    for (size_t i = 0; i < root->nchildren; i++) {
+        const DiskNode *c = root->children[i];
+        if (!c || c->kind == DISK_NODE_OTHER) continue;
+        unsigned long long w = disk_node_weight(c, use_disk);
+        if (w == 0) continue;
+        TopEntry e = {c, w};
+        top_heap_push(&heap, &heap_n, &heap_cap, e);
+    }
+    while (heap_n > 0 && nres < max) {
+        TopEntry top = top_heap_pop(heap, &heap_n);
+        res[nres++] = top;
+        if (top.node->kind == DISK_NODE_DIR) {
+            for (size_t i = 0; i < top.node->nchildren; i++) {
+                const DiskNode *c = top.node->children[i];
+                if (!c || c->kind == DISK_NODE_OTHER) continue;
+                unsigned long long w = disk_node_weight(c, use_disk);
+                if (w == 0) continue;
+                TopEntry e = {c, w};
+                top_heap_push(&heap, &heap_n, &heap_cap, e);
+            }
+        }
+    }
+    free(heap);
+    if (nres > 1) qsort(res, nres, sizeof *res, top_entry_cmp);
+    for (size_t i = 0; i < nres; i++) out[i] = res[i].node;
+    free(res);
+    return nres;
+}

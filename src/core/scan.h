@@ -80,5 +80,12 @@ void disk_node_sort(DiskNode *node);
 bool disk_node_add_child(DiskNode *parent, DiskNode *child);
 /* Allocates a node with a copied name (NULL on failure). */
 DiskNode *disk_node_new(const char *name, DiskNodeKind kind);
+/* Collects up to max largest real entries (directories and files; never the
+ * root or an OTHER aggregate) inside root's subtree, ordered by weight
+ * descending (name ascending on ties). Uses a small best-first frontier, so
+ * cost is proportional to the branching of the visited paths, not the size of
+ * the subtree. Writes at most max pointers to out and returns the count. */
+size_t disk_collect_top(const DiskNode *root, bool use_disk, size_t max,
+                        const DiskNode **out);
 
 #endif
