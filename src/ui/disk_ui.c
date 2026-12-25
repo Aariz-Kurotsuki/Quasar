@@ -31,6 +31,7 @@ typedef struct {
     GtkWidget *back_btn;
     GtkWidget *up_btn;
     GtkWidget *mode_btn;
+    GtkWidget *term_btn;
 
     char root_path[1024];
     DiskNode *tree;
@@ -55,6 +56,8 @@ typedef struct {
 } App;
 
 static App g_app;
+
+static void show_error(App *app, const char *msg);
 
 static unsigned long long now_ms(void) {
     return (unsigned long long)(g_get_monotonic_time() / 1000);
@@ -241,12 +244,7 @@ static gboolean scan_done_idle(gpointer data) {
         char *msg = g_strdup_printf("Scan failed: %s",
                                     job->err[0] ? job->err : "unknown error");
         gtk_label_set_text(GTK_LABEL(app->status), msg);
-        GtkWidget *dlg = gtk_message_dialog_new(
-            GTK_WINDOW(app->window), GTK_DIALOG_DESTROY_WITH_PARENT,
-            GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", msg);
-        gtk_window_set_title(GTK_WINDOW(dlg), "ATLAS Disk");
-        g_signal_connect(dlg, "response", G_CALLBACK(gtk_widget_destroy), NULL);
-        gtk_widget_show_all(dlg);
+        show_error(app, msg);
         g_free(msg);
         app->elapsed_ms = job->elapsed_ms;
         free(job);
@@ -531,12 +529,59 @@ static gboolean press_cb(GtkWidget *widget, GdkEventButton *ev, gpointer data) {
     return FALSE;
 }
 
+static void show_error(App *app, const char *msg) {
+    GtkWidget *dlg = gtk_message_dialog_new(
+        GTK_WINDOW(app->window), GTK_DIALOG_DESTROY_WITH_PARENT,
+        GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", msg);
+    gtk_window_set_title(GTK_WINDOW(dlg), "ATLAS Disk");
+    g_signal_connect(dlg, "response", G_CALLBACK(gtk_widget_destroy), NULL);
+    gtk_widget_show_all(dlg);
+}
+
+static void open_terminal_view(App *app) {
+    if (!app->current) return;
+    if (app->current->kind != DISK_NODE_DIR) {
+        show_error(app, "Select a folder to open in ATLAS Terminal.");
+        return;
+    }
+    char *path = disk_node_path(app->current);
+    if (!path || !path[0]) {
+        free(path);
+        show_error(app, "Could not resolve the current folder path.");
+        return;
+    }
+    char *prog = g_find_program_in_path("atlas-terminal");
+    if (!prog) {
+        free(path);
+        show_error(app,
+                   "atlas-terminal was not found in PATH.\n"
+                   "Install ATLAS Terminal to open folders from ATLAS Disk.");
+        return;
+    }
+    GError *err = NULL;
+    gchar *argv[] = {prog, NULL};
+    if (!g_spawn_async(path, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL,
+                       &err)) {
+        char *msg = g_strdup_printf("Could not start atlas-terminal:\n%s",
+                                    err ? err->message : "unknown error");
+        show_error(app, msg);
+        g_free(msg);
+        if (err) g_error_free(err);
+    }
+    free(prog);
+    free(path);
+}
+
 static gboolean key_cb(GtkWidget *widget, GdkEventKey *ev, gpointer data) {
     App *app = data;
     (void)widget;
     if (ev->state & GDK_CONTROL_MASK) {
         if (ev->keyval == GDK_KEY_q || ev->keyval == GDK_KEY_Q) {
             gtk_widget_destroy(app->window);
+            return TRUE;
+        }
+        if (ev->keyval == GDK_KEY_t || ev->keyval == GDK_KEY_T) {
+            if (!app->job) open_terminal_view(app);
             return TRUE;
         }
         return FALSE;
@@ -581,6 +626,13 @@ static void rescan_clicked(GtkButton *btn, gpointer data) {
     (void)btn;
     App *app = data;
     start_scan(app, app->root_path);
+}
+
+static void terminal_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    App *app = data;
+    if (app->job) return;
+    open_terminal_view(app);
 }
 
 static void mode_toggled(GtkToggleButton *btn, gpointer data) {
@@ -662,6 +714,13 @@ int disk_ui_run(const char *path) {
     gtk_widget_set_tooltip_text(rescan_btn, "Scan again (F5)");
     g_signal_connect(rescan_btn, "clicked", G_CALLBACK(rescan_clicked), app);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(header), rescan_btn);
+
+    app->term_btn = gtk_button_new_with_label("Terminal");
+    gtk_widget_set_tooltip_text(app->term_btn,
+                                "Open this folder in ATLAS Terminal (Ctrl+T)");
+    g_signal_connect(app->term_btn, "clicked", G_CALLBACK(terminal_clicked),
+                     app);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), app->term_btn);
     gtk_window_set_titlebar(GTK_WINDOW(app->window), header);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);

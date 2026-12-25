@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 #ifndef DISK_VERSION
-#define DISK_VERSION "0.1.0"
+#define DISK_VERSION "0.2.0"
 #endif
 
 static char *dup_str(const char *s) {

@@ -6,7 +6,7 @@
 #include <string.h>
 
 #ifndef DISK_VERSION
-#define DISK_VERSION "0.1.0"
+#define DISK_VERSION "0.2.0"
 #endif
 
 static void text_row(const DiskNode *node, int depth, FILE *out) {

@@ -76,7 +76,12 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
   updates the bottom label; click zooms to the clicked directory (or the
   parent of a clicked file), pushing the previous view onto a heap history
   array; Back/Up/Backspace/Esc/Alt+Left and mouse back navigate; the toggle
-  re-weights the layout; Rescan/F5 restarts the scan; q/Ctrl+Q closes.
+  re-weights the layout; Rescan/F5 restarts the scan; Terminal/Ctrl+T resolves
+  the current directory with `disk_node_path`, looks up `atlas-terminal` with
+  `g_find_program_in_path`, and spawns it through `g_spawn_async` with the
+  folder as working directory (GError or a missing program produces a modal
+  error dialog; the action is ignored while a scan job is running);
+  q/Ctrl+Q closes.
 - **Shutdown** — cancels any running scan, removes the status timer, frees
   layout/tree/history and deletes `status.json` before quitting the GTK loop.
 

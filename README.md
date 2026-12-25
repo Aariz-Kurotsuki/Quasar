@@ -26,9 +26,11 @@ Cairo renderer are its own, in a few thousand lines of readable C.
 - **Responsive scans** — scanning runs in a worker thread with atomic
   cancellation; Rescan or F5 starts a fresh scan, and the previous result
   stays visible until the new one finishes.
-- **Constellation-aware** — publishes a contract-v1 `status.json` and exposes
+- **Constellation-aware** — publishes a contract-v1 `status.json`, exposes
   sibling ATLAS nodes (Terminal, ATEX, AT-Find, Edit, Monitor) passively from
-  their status files through the `--status`/`--mesh` CLI views.
+  their status files through the `--status`/`--mesh` CLI views, and opens the
+  folder in view in ATLAS Terminal with one click (or `Ctrl+T`) when
+  `atlas-terminal` is installed.
 - **Safe by default** — validated JSON output (invalid UTF-8 escaped), bounded
   reads of sibling status files, atomic state writes, and unreadable
   subtrees/stat failures recorded as error counts instead of aborting a scan.
@@ -79,6 +81,10 @@ allocated size. The JSON report contains `node`, `contract`, `version`,
 - **Allocated / Apparent** switches the area weight between allocated blocks
   and apparent file size.
 - **Rescan** or **F5** rescans the same root (cancelling any scan in flight).
+- **Terminal** or **Ctrl+T** opens the folder currently in view in ATLAS
+  Terminal (spawned in that folder; a clear message appears if
+  `atlas-terminal` is not installed). Nothing is spawned while a scan is
+  running.
 - **q** or **Ctrl+Q** closes the window.
 
 ## Integration
@@ -89,7 +95,7 @@ ATLAS Disk is a node in the ATLAS constellation (contract v1).
 written atomically (`ATLAS_CACHE_DIR`, else `XDG_CACHE_HOME`, else `~/.cache`):
 
 ```json
-{"node":"atlas-disk","contract":1,"version":"0.1.0","present":true,"pid":1234,
+{"node":"atlas-disk","contract":1,"version":"0.2.0","present":true,"pid":1234,
  "updated":1700000000,"root":"/home/me/Projects","state":"idle","files":4510,
  "dirs":320,"disk":123456789,"size":98765432,"errors":0,"elapsed_ms":812}
 ```
@@ -110,7 +116,7 @@ atlas-disk --status --json   # {"node":"atlas-disk","contract":1,...,"present":t
 atlas-disk --mesh --json     # {"node":"atlas-disk",...,"mesh":{...}}
 ```
 
-## Limitations in 0.1.0
+## Limitations in 0.2.0
 
 - Directory apparent sizes include the directory entry's own `st_size`; the
   apparent sum therefore differs slightly from the sum of file sizes.
@@ -123,7 +129,10 @@ atlas-disk --mesh --json     # {"node":"atlas-disk",...,"mesh":{...}}
   aggregated, so a huge directory of equally sized files shows an `other
   files` tile rather than every name.
 - The scanner is single-threaded per scan and there is no filter/exclude
-  pattern, deletion, or "open in file manager" action yet.
+  pattern or deletion action yet.
+- Opening the current folder in ATLAS Terminal requires `atlas-terminal` in
+  `PATH`; there are no other external actions (no file manager reveal or
+  editor hand-off).
 - Tree depth is capped at 256 and layout rectangles at 40,000; deeper or
   denser trees stop adding rectangles gracefully.
 
