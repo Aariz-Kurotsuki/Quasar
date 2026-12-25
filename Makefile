@@ -44,15 +44,37 @@ test: tests/test_core
 run: atlas-disk
 	./atlas-disk --ui
 
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+DATADIR ?= $(PREFIX)/share
+APPDIR ?= $(DATADIR)/applications
+ICONDIR ?= $(DATADIR)/icons/hicolor/scalable/apps
+
 install: atlas-disk
-	install -Dm755 atlas-disk $(DESTDIR)/usr/local/bin/atlas-disk
-	install -Dm644 data/atlas-disk.desktop $(DESTDIR)/usr/local/share/applications/atlas-disk.desktop
-	install -Dm644 data/atlas-disk.svg $(DESTDIR)/usr/local/share/icons/hicolor/scalable/apps/atlas-disk.svg
+	install -Dm755 atlas-disk "$(DESTDIR)$(BINDIR)/atlas-disk"
+	install -Dm644 data/atlas-disk.desktop "$(DESTDIR)$(APPDIR)/atlas-disk.desktop"
+	install -Dm644 data/atlas-disk.svg "$(DESTDIR)$(ICONDIR)/atlas-disk.svg"
+	@if [ -z "$(DESTDIR)" ]; then \
+	  if command -v update-desktop-database >/dev/null 2>&1; then \
+	    update-desktop-database "$(APPDIR)" >/dev/null 2>&1 || true; \
+	  fi; \
+	  if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+	    gtk-update-icon-cache -f -t "$(DATADIR)/icons/hicolor" >/dev/null 2>&1 || true; \
+	  fi; \
+	fi
 
 uninstall:
-	rm -f $(DESTDIR)/usr/local/bin/atlas-disk \
-	      $(DESTDIR)/usr/local/share/applications/atlas-disk.desktop \
-	      $(DESTDIR)/usr/local/share/icons/hicolor/scalable/apps/atlas-disk.svg
+	rm -f "$(DESTDIR)$(BINDIR)/atlas-disk" \
+	      "$(DESTDIR)$(APPDIR)/atlas-disk.desktop" \
+	      "$(DESTDIR)$(ICONDIR)/atlas-disk.svg"
+	@if [ -z "$(DESTDIR)" ]; then \
+	  if command -v update-desktop-database >/dev/null 2>&1; then \
+	    update-desktop-database "$(APPDIR)" >/dev/null 2>&1 || true; \
+	  fi; \
+	  if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+	    gtk-update-icon-cache -f -t "$(DATADIR)/icons/hicolor" >/dev/null 2>&1 || true; \
+	  fi; \
+	fi
 
 clean:
 	rm -f atlas-disk tests/test_core

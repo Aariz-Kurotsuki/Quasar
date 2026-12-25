@@ -7,5 +7,6 @@ Exec=atlas-disk --ui
 TryExec=atlas-disk
 Icon=atlas-disk
 Terminal=false
-Categories=System;FileTools;Utility;
+Categories=Utility;FileTools;
 StartupNotify=true
+StartupWMClass=atlas-disk

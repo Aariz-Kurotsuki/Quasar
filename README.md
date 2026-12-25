@@ -76,8 +76,22 @@ make                  # builds ./atlas-disk
 make test             # core self-tests, no display or GTK needed
 ./atlas-disk --help
 ./atlas-disk --ui ~/Projects
-sudo make install     # /usr/local/bin/atlas-disk, desktop entry and icon
 ```
+
+Install (binary, desktop entry, icon and menu/icon cache refresh):
+
+```sh
+sudo make install                       # system-wide (/usr/local)
+make install PREFIX=$HOME/.local        # per-user, no sudo
+make install DESTDIR=/tmp/pkg PREFIX=/usr  # staged packaging install
+sudo make uninstall                     # remove the installed files
+```
+
+`PREFIX` (default `/usr/local`) selects the install root, `BINDIR`/`APPDIR`/
+`ICONDIR` can override individual locations, and `DESTDIR` supports staging.
+`update-desktop-database` and `gtk-update-icon-cache` run only for real
+(non-staged) installs when those tools are available. Uninstall accepts the
+same overrides.
 
 ## Usage
 
