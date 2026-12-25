@@ -25,7 +25,9 @@ helper, squarified treemap layout and Cairo renderer are its own C modules.
   Allocated/Apparent mode, Rescan, Terminal and Settings icon buttons, a
   clickable breadcrumb strip, six HUD stat tiles and a volume-usage meter.
 - **Own scanner, no daemon** — a single event-driven UI process (or a
-  one-shot CLI). Nothing is polled or left running in the background.
+  one-shot CLI). Nothing is polled or left running in the background. Scans
+  fan out across a bounded pool of worker threads (one per CPU, up to four) so
+  metadata reads on slow or network disks overlap instead of serialising.
 - **Hardlink-safe accounting** — regular files with multiple links are counted
   once per scan by device/inode; symlinks are shown by link size and never
   followed below the root.
@@ -43,9 +45,11 @@ helper, squarified treemap layout and Cairo renderer are its own C modules.
 - **Eight Black/White themes** — main surfaces stay pure black or white.
   Accent variants (Blue, Gold, Rose on either canvas) tint only tiles, logo,
   meter, selection and highlights; none of them colour the canvas or text.
-- **Responsive scans** — scanning runs in a worker thread with atomic
-  cancellation; Rescan or F5 starts a fresh scan, and the previous result
-  stays visible until the new one finishes.
+- **Responsive scans** — scanning runs off the UI thread on a small worker
+  pool with batched progress (no per-file lock contention), Linux best-effort
+  I/O priority so it yields the disk to other apps, and atomic cancellation;
+  Rescan or F5 starts a fresh scan, and the previous result stays visible
+  until the new one finishes.
 - **Constellation-aware** — publishes a contract-v1 `status.json`, exposes
   sibling ATLAS nodes (Terminal, ATEX, AT-Find, Lyra, Orion) passively from
   their status files through the `--status`/`--mesh` CLI views, and opens the

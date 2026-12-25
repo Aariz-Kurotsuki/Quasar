@@ -349,7 +349,8 @@ static void test_scan(const char *base) {
 
     DiskProgressSnapshot snap;
     disk_progress_snapshot(&prog, &snap);
-    check(snap.files >= 45 && snap.dirs >= 6, "progress snapshot populated");
+    check(snap.files == 45 && snap.dirs == 6,
+          "progress snapshot matches tree totals");
 
     disk_node_free(tree);
     disk_progress_destroy(&prog);

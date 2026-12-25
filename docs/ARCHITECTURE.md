@@ -8,19 +8,31 @@ with either the GTK UI or a small stub when GTK3 is unavailable.
 ## Core modules
 
 - **`scan.c` / `scan.h`** — the directory walker. `disk_scan` validates the
-  root with `stat` (following a symlink at the root only), then walks with
-  `open(O_DIRECTORY|O_NOFOLLOW)` for subdirectories and `fdopendir` /
-  `readdir` / `fstatat(AT_SYMLINK_NOFOLLOW)` for entries. Symlinks are never
+  root with `stat` (following a symlink at the root only), then fans the walk
+  out over a bounded worker pool (CPUs, capped at four; the calling thread is
+  one of them). Each directory is one task; a worker opens it with
+  `open(O_DIRECTORY|O_NOFOLLOW)`, reads it with `fdopendir` / `readdir` /
+  `fstatat(AT_SYMLINK_NOFOLLOW)` (entries whose `d_type` is `DT_DIR` skip
+  the stat and are confirmed when opened) and queues its subdirectories.
+  A directory's node is attached to its parent when it and all descendants
+  finish (`pending` counter, sorted then), so totals stay exact and the tree
+  is built bottom-up from any number of threads. Symlinks are never
   followed below the root. Regular files with `st_nlink > 1` are looked up in
-  an open-addressed `(dev, ino)` hash set; duplicates are recorded as children
-  with zero size so they still appear in counts, while totals are counted
-  once. Each directory keeps the 32 largest non-directory entries and folds
-  the remainder into an `OTHER` node (`other files (N)`). Totals use saturating
+  an open-addressed `(dev, ino)` hash set protected by its own mutex;
+  duplicates are recorded as children with zero size so they still appear in
+  counts, while totals are counted once. Each directory keeps the 32 largest
+  non-directory entries and folds the remainder into an `OTHER` node
+  (`other files (N)`). Totals use saturating
   addition. Unreadable directories, stat failures and depth limits (>256)
   increment `errors` instead of aborting. Nodes are sorted by allocated bytes
-  descending (apparent size and name break ties). `DiskProgress` carries a
-  mutex-protected snapshot plus a `volatile sig_atomic_t` cancel flag and an
-  atomically replaced current-path buffer for the progress bar/status.
+  descending (apparent size and name break ties). Workers accumulate counters
+  locally and add them to `DiskProgress` under its mutex in batches (every
+  512 entries and once per directory), which avoids per-file lock traffic; the
+  snapshot also carries a `volatile sig_atomic_t` cancel flag and the current
+  path for the progress bar/status. Workers set the Linux best-effort I/O
+  priority to level 7 so a scan on a busy disk does not starve interactive
+  apps. A failure or cancellation aborts the pool, drops in-flight partial
+  trees and joins every worker before `disk_scan` returns.
   `disk_collect_top(node, use_disk, max, out)` selects the largest `max`
   non-aggregate entries in a subtree (skipping the view itself, `OTHER` nodes
   and zero weights) with a bounded best-first frontier heap ordered by weight

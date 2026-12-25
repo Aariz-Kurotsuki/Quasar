@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 #include "core/scan.h"
 
 #include <dirent.h>
@@ -8,6 +9,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(SYS_ioprio_set)
+#include <sys/syscall.h>
+extern long syscall(long number, ...);
+#endif
 
 #define DISK_TOP_FILES 32
 #define DISK_MAX_DEPTH 256
@@ -223,50 +228,100 @@ typedef struct {
     unsigned long long size;
 } TopFile;
 
-typedef struct {
+typedef struct ScanTask ScanTask;
+typedef struct ScanPool ScanPool;
+typedef struct Worker Worker;
+
+struct ScanTask {
+    char *path;
+    char *name;
+    int depth;
+    ScanTask *parent;
+    DiskNode *node;      /* live once the directory has been read */
+    size_t pending;      /* child tasks not yet completed */
+    ScanTask *qnext;     /* work queue link */
+    ScanTask *anext;     /* all-tasks list link */
+};
+
+struct Worker {
+    ScanPool *pool;
+    unsigned long long files, dirs, disk, size, errors;
+    char current[512];
+};
+
+struct ScanPool {
     DiskProgress *prog;
     HlSet hl;
-    bool cancelled;
+    pthread_mutex_t hl_lock;
+
+    pthread_mutex_t lock;
+    pthread_cond_t work_cv;
+    ScanTask *qhead, *qtail;
+    ScanTask *all;
+    ScanTask *root_task;
+    DiskNode *root;
+    bool aborted;
     bool oom;
-} ScanCtx;
+    bool cancelled;
+    volatile sig_atomic_t stop;
+};
 
-static void prog_error(ScanCtx *ctx) {
-    if (!ctx->prog) return;
-    pthread_mutex_lock(&ctx->prog->lock);
-    ctx->prog->errors = sadd(ctx->prog->errors, 1);
-    pthread_mutex_unlock(&ctx->prog->lock);
-}
+/* ---------- progress batching ---------- */
 
-static void prog_enter_dir(ScanCtx *ctx, const char *path,
-                           unsigned long long disk, unsigned long long size) {
-    if (!ctx->prog) return;
-    pthread_mutex_lock(&ctx->prog->lock);
-    ctx->prog->dirs = sadd(ctx->prog->dirs, 1);
-    ctx->prog->disk = sadd(ctx->prog->disk, disk);
-    ctx->prog->size = sadd(ctx->prog->size, size);
-    if (path) {
-        size_t n = strlen(path);
-        if (n >= sizeof ctx->prog->current) n = sizeof ctx->prog->current - 1;
-        memcpy(ctx->prog->current, path, n);
-        ctx->prog->current[n] = '\0';
+static void local_flush(ScanPool *p, Worker *w) {
+    if (!p->prog) return;
+    if (w->files == 0 && w->dirs == 0 && w->disk == 0 && w->size == 0 &&
+        w->errors == 0)
+        return;
+    pthread_mutex_lock(&p->prog->lock);
+    p->prog->files = sadd(p->prog->files, w->files);
+    p->prog->dirs = sadd(p->prog->dirs, w->dirs);
+    p->prog->disk = sadd(p->prog->disk, w->disk);
+    p->prog->size = sadd(p->prog->size, w->size);
+    p->prog->errors = sadd(p->prog->errors, w->errors);
+    if (w->current[0]) {
+        size_t n = strlen(w->current);
+        if (n >= sizeof p->prog->current) n = sizeof p->prog->current - 1;
+        memcpy(p->prog->current, w->current, n);
+        p->prog->current[n] = '\0';
     }
-    pthread_mutex_unlock(&ctx->prog->lock);
+    pthread_mutex_unlock(&p->prog->lock);
+    w->files = w->dirs = w->disk = w->size = w->errors = 0;
 }
 
-static void prog_file(ScanCtx *ctx, unsigned long long disk,
-                      unsigned long long size) {
-    if (!ctx->prog) return;
-    pthread_mutex_lock(&ctx->prog->lock);
-    ctx->prog->files = sadd(ctx->prog->files, 1);
-    ctx->prog->disk = sadd(ctx->prog->disk, disk);
-    ctx->prog->size = sadd(ctx->prog->size, size);
-    pthread_mutex_unlock(&ctx->prog->lock);
+static void local_error(Worker *w) {
+    w->errors = sadd(w->errors, 1);
 }
 
-static bool check_cancel(ScanCtx *ctx) {
-    if (ctx->prog && ctx->prog->cancel) ctx->cancelled = true;
-    return ctx->cancelled;
+static void pool_abort(ScanPool *p, bool cancelled, bool oom) {
+    /* caller holds p->lock */
+    if (cancelled) p->cancelled = true;
+    if (oom) p->oom = true;
+    if (!p->aborted) {
+        p->stop = 1;
+        p->aborted = true;
+        pthread_cond_broadcast(&p->work_cv);
+    }
 }
+
+static void abort_pool(ScanPool *p, bool cancelled, bool oom) {
+    pthread_mutex_lock(&p->lock);
+    pool_abort(p, cancelled, oom);
+    pthread_mutex_unlock(&p->lock);
+}
+
+static bool check_cancelled(Worker *w) {
+    ScanPool *p = w->pool;
+    if (p->stop) return true;
+    if (p->prog && p->prog->cancel) {
+        local_flush(p, w);
+        abort_pool(p, true, false);
+        return true;
+    }
+    return false;
+}
+
+/* ---------- small helpers ---------- */
 
 static void top_free(TopFile *top, size_t n) {
     if (!top) return;
@@ -307,93 +362,155 @@ static char *join_child(const char *dir, const char *name) {
     return p;
 }
 
-static DiskNode *scan_dir(ScanCtx *ctx, const char *path, const char *name,
-                          int depth) {
-    if (check_cancel(ctx)) return NULL;
-    if (depth > DISK_MAX_DEPTH) {
-        DiskNode *n = disk_node_new(name, DISK_NODE_DIR);
-        if (!n) {
-            ctx->oom = true;
-            return NULL;
-        }
-        n->dirs = 1;
-        n->errors = 1;
-        prog_error(ctx);
-        return n;
+static void free_task_kids(ScanTask **kids, size_t n) {
+    if (!kids) return;
+    for (size_t i = 0; i < n; i++) {
+        if (!kids[i]) continue;
+        free(kids[i]->path);
+        free(kids[i]->name);
+        free(kids[i]);
     }
+    free(kids);
+}
+
+/* ---------- completion (pool->lock held) ---------- */
+
+static void finalize_task_locked(ScanPool *p, ScanTask *task) {
+    for (;;) {
+        if (p->aborted) return;
+        DiskNode *node = task->node;
+        if (node && node->nchildren > 1) disk_node_sort(node);
+        ScanTask *parent = task->parent;
+        if (!parent) {
+            p->root = node;
+            pthread_cond_broadcast(&p->work_cv);
+            return;
+        }
+        if (node && !disk_node_add_child(parent->node, node)) {
+            task->node = NULL;
+            disk_node_free(node);
+            pool_abort(p, false, true);
+            return;
+        }
+        /* The parent now owns this node; make sure cleanup on abort cannot
+         * free it a second time through the task. */
+        task->node = NULL;
+        if (parent->pending == 0) return; /* defensive */
+        parent->pending--;
+        if (parent->pending > 0) return;
+        task = parent;
+    }
+}
+
+/* ---------- directory scan ---------- */
+
+static void scan_task(Worker *w, ScanTask *task) {
+    ScanPool *p = w->pool;
+    if (p->stop) return;
+
+    DiskNode *node = NULL;
+    char **subdirs = NULL;
+    size_t nsubdirs = 0, capsubdirs = 0;
+    bool failed = false;
+    bool oom = false;
+
+    if (task->depth > DISK_MAX_DEPTH) {
+        node = disk_node_new(task->name, DISK_NODE_DIR);
+        if (!node) {
+            abort_pool(p, false, true);
+            return;
+        }
+        node->dirs = 1;
+        node->errors = 1;
+        local_error(w);
+        goto dispatch;
+    }
+
     int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-    if (depth > 0) flags |= O_NOFOLLOW;
+    if (task->depth > 0) flags |= O_NOFOLLOW;
     int fd;
     do {
-        fd = open(path, flags);
+        fd = open(task->path, flags);
     } while (fd < 0 && errno == EINTR);
-    DiskNode *node = disk_node_new(name, DISK_NODE_DIR);
+    node = disk_node_new(task->name, DISK_NODE_DIR);
     if (!node) {
         if (fd >= 0) close(fd);
-        ctx->oom = true;
-        return NULL;
+        abort_pool(p, false, true);
+        return;
     }
     if (fd < 0) {
         node->dirs = 1;
         node->errors = 1;
-        prog_error(ctx);
-        return node;
+        local_error(w);
+        goto dispatch;
     }
     struct stat dst;
     if (fstat(fd, &dst) != 0) {
         close(fd);
         node->dirs = 1;
         node->errors = 1;
-        prog_error(ctx);
-        return node;
+        local_error(w);
+        goto dispatch;
     }
     node->disk = (unsigned long long)dst.st_blocks * 512ULL;
     node->size = (unsigned long long)dst.st_size;
     node->dirs = 1;
-    prog_enter_dir(ctx, path, node->disk, node->size);
+    w->dirs = sadd(w->dirs, 1);
+    w->disk = sadd(w->disk, node->disk);
+    w->size = sadd(w->size, node->size);
+    snprintf(w->current, sizeof w->current, "%.*s",
+             (int)(sizeof w->current - 1), task->path);
 
     DIR *dir = fdopendir(fd);
     if (!dir) {
         close(fd);
         node->errors = sadd(node->errors, 1);
-        prog_error(ctx);
-        return node;
+        local_error(w);
+        goto dispatch;
     }
 
     TopFile *top = calloc(DISK_TOP_FILES, sizeof *top);
     if (!top) {
         closedir(dir);
         disk_node_free(node);
-        ctx->oom = true;
-        return NULL;
+        abort_pool(p, false, true);
+        return;
     }
-    char **subdirs = NULL;
-    size_t nsubdirs = 0, capsubdirs = 0;
     size_t ntop = 0;
     unsigned long long other_disk = 0, other_size = 0, other_files = 0;
+    size_t since_flush = 0;
 
     for (;;) {
-        if (check_cancel(ctx)) break;
+        if (check_cancelled(w)) {
+            failed = true;
+            break;
+        }
         errno = 0;
         struct dirent *de = readdir(dir);
         if (!de) {
             if (errno != 0) {
                 node->errors = sadd(node->errors, 1);
-                prog_error(ctx);
+                local_error(w);
             }
             break;
         }
         const char *en = de->d_name;
         if (!strcmp(en, ".") || !strcmp(en, "..")) continue;
+        bool isdir = (de->d_type == DT_DIR);
         struct stat st;
-        if (fstatat(dirfd(dir), en, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            node->errors = sadd(node->errors, 1);
-            prog_error(ctx);
-            continue;
+        memset(&st, 0, sizeof st);
+        if (!isdir) {
+            if (fstatat(dirfd(dir), en, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                node->errors = sadd(node->errors, 1);
+                local_error(w);
+                continue;
+            }
+            isdir = S_ISDIR(st.st_mode);
         }
-        if (S_ISDIR(st.st_mode)) {
+        if (isdir) {
             if (!add_subdir(&subdirs, &nsubdirs, &capsubdirs, en)) {
-                ctx->oom = true;
+                oom = true;
+                failed = true;
                 break;
             }
             continue;
@@ -401,16 +518,26 @@ static DiskNode *scan_dir(ScanCtx *ctx, const char *path, const char *name,
         unsigned long long disk = (unsigned long long)st.st_blocks * 512ULL;
         unsigned long long size = (unsigned long long)st.st_size;
         if (S_ISREG(st.st_mode) && st.st_nlink > 1) {
-            if (hl_seen(&ctx->hl, st.st_dev, st.st_ino)) {
+            pthread_mutex_lock(&p->hl_lock);
+            bool seen = hl_seen(&p->hl, st.st_dev, st.st_ino);
+            pthread_mutex_unlock(&p->hl_lock);
+            if (seen) {
                 disk = 0;
                 size = 0;
             }
         }
-        prog_file(ctx, disk, size);
+        w->files = sadd(w->files, 1);
+        w->disk = sadd(w->disk, disk);
+        w->size = sadd(w->size, size);
+        if (++since_flush >= 512) {
+            since_flush = 0;
+            local_flush(p, w);
+        }
         if (ntop < DISK_TOP_FILES) {
             top[ntop].name = dup_str(en);
             if (!top[ntop].name) {
-                ctx->oom = true;
+                oom = true;
+                failed = true;
                 break;
             }
             top[ntop].disk = disk;
@@ -433,7 +560,8 @@ static DiskNode *scan_dir(ScanCtx *ctx, const char *path, const char *name,
                 top[mini].name = dup_str(en);
                 if (!top[mini].name) {
                     top[mini].name = NULL;
-                    ctx->oom = true;
+                    oom = true;
+                    failed = true;
                     break;
                 }
                 top[mini].disk = disk;
@@ -447,19 +575,19 @@ static DiskNode *scan_dir(ScanCtx *ctx, const char *path, const char *name,
     }
     closedir(dir);
 
-    if (ctx->oom || ctx->cancelled) {
+    if (failed || p->stop) {
+        if (oom) abort_pool(p, false, true);
         top_free(top, ntop);
         free(top);
         free_subdirs(subdirs, nsubdirs);
         disk_node_free(node);
-        return NULL;
+        return;
     }
 
-    /* Add the largest files as children. */
     for (size_t i = 0; i < ntop; i++) {
         DiskNode *f = disk_node_new(top[i].name, DISK_NODE_FILE);
         if (!f) {
-            ctx->oom = true;
+            oom = true;
             break;
         }
         f->disk = top[i].disk;
@@ -467,63 +595,142 @@ static DiskNode *scan_dir(ScanCtx *ctx, const char *path, const char *name,
         f->files = 1;
         if (!disk_node_add_child(node, f)) {
             disk_node_free(f);
-            ctx->oom = true;
+            oom = true;
             break;
         }
     }
     top_free(top, ntop);
     free(top);
-    if (ctx->oom) {
+    if (oom) {
+        abort_pool(p, false, true);
         free_subdirs(subdirs, nsubdirs);
         disk_node_free(node);
-        return NULL;
+        return;
     }
     if (other_files > 0) {
         DiskNode *o = disk_node_new("other files", DISK_NODE_OTHER);
         if (!o) {
-            ctx->oom = true;
+            oom = true;
         } else {
             o->disk = other_disk;
             o->size = other_size;
             o->files = other_files;
             if (!disk_node_add_child(node, o)) {
                 disk_node_free(o);
-                ctx->oom = true;
+                oom = true;
             }
         }
-        if (ctx->oom) {
+        if (oom) {
+            abort_pool(p, false, true);
             free_subdirs(subdirs, nsubdirs);
             disk_node_free(node);
-            return NULL;
+            return;
         }
     }
 
-    for (size_t i = 0; i < nsubdirs; i++) {
-        if (check_cancel(ctx)) break;
-        char *childpath = join_child(path, subdirs[i]);
-        if (!childpath) {
-            ctx->oom = true;
-            break;
+dispatch:
+    local_flush(p, w);
+    {
+        ScanTask **kids = NULL;
+        size_t nkids = 0;
+        if (nsubdirs > 0) {
+            kids = calloc(nsubdirs, sizeof *kids);
+            if (!kids) {
+                abort_pool(p, false, true);
+                free_subdirs(subdirs, nsubdirs);
+                disk_node_free(node);
+                return;
+            }
+            for (size_t i = 0; i < nsubdirs; i++) {
+                ScanTask *k = calloc(1, sizeof *k);
+                if (!k) {
+                    oom = true;
+                    break;
+                }
+                k->path = join_child(task->path, subdirs[i]);
+                k->name = dup_str(subdirs[i]);
+                k->depth = task->depth + 1;
+                k->parent = task;
+                if (!k->path || !k->name) {
+                    free(k->path);
+                    free(k->name);
+                    free(k);
+                    oom = true;
+                    break;
+                }
+                kids[nkids++] = k;
+            }
+            free_subdirs(subdirs, nsubdirs);
+            subdirs = NULL;
+            nsubdirs = 0;
+            if (oom) {
+                abort_pool(p, false, true);
+                free_task_kids(kids, nkids);
+                free(kids);
+                disk_node_free(node);
+                return;
+            }
         }
-        DiskNode *child = scan_dir(ctx, childpath, subdirs[i], depth + 1);
-        free(childpath);
-        if (!child) {
-            if (!ctx->oom && !ctx->cancelled) ctx->oom = true;
-            break;
+        pthread_mutex_lock(&p->lock);
+        if (p->aborted) {
+            pthread_mutex_unlock(&p->lock);
+            free_task_kids(kids, nkids);
+            free(kids);
+            if (node) disk_node_free(node);
+            return;
         }
-        if (!disk_node_add_child(node, child)) {
-            disk_node_free(child);
-            ctx->oom = true;
-            break;
+        task->node = node;
+        task->pending = nkids;
+        for (size_t i = 0; i < nkids; i++) {
+            ScanTask *k = kids[i];
+            k->qnext = NULL;
+            k->anext = p->all;
+            p->all = k;
+            if (p->qtail) p->qtail->qnext = k;
+            else p->qhead = k;
+            p->qtail = k;
         }
+        free(kids);
+        if (nkids == 0) {
+            finalize_task_locked(p, task);
+        } else {
+            pthread_cond_broadcast(&p->work_cv);
+        }
+        pthread_mutex_unlock(&p->lock);
     }
-    free_subdirs(subdirs, nsubdirs);
-    if (ctx->oom || ctx->cancelled) {
-        disk_node_free(node);
-        return NULL;
+}
+
+static void *worker_main(void *arg) {
+    Worker *w = arg;
+    ScanPool *p = w->pool;
+#if defined(__linux__) && defined(SYS_ioprio_set)
+    /* Lowest best-effort I/O priority: scanning should not starve other
+     * applications that are using the same disk. */
+    (void)syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0,
+                  (2 << 13) | 7 /* IOPRIO_CLASS_BE, level 7 */);
+#endif
+    for (;;) {
+        ScanTask *task = NULL;
+        pthread_mutex_lock(&p->lock);
+        for (;;) {
+            if (p->aborted || p->root) {
+                pthread_mutex_unlock(&p->lock);
+                local_flush(p, w);
+                return NULL;
+            }
+            if (p->qhead) {
+                task = p->qhead;
+                p->qhead = task->qnext;
+                if (!p->qhead) p->qtail = NULL;
+                task->qnext = NULL;
+                break;
+            }
+            pthread_cond_wait(&p->work_cv, &p->lock);
+        }
+        pthread_mutex_unlock(&p->lock);
+        scan_task(w, task);
+        local_flush(p, w);
     }
-    disk_node_sort(node);
-    return node;
 }
 
 DiskNode *disk_scan(const char *root, DiskProgress *prog, char *err,
@@ -542,22 +749,114 @@ DiskNode *disk_scan(const char *root, DiskProgress *prog, char *err,
         if (err && errsz) snprintf(err, errsz, "%s: not a directory", root);
         return NULL;
     }
-    ScanCtx ctx;
-    memset(&ctx, 0, sizeof ctx);
-    ctx.prog = prog;
-    DiskNode *tree = scan_dir(&ctx, root, root, 0);
-    hl_free(&ctx.hl);
-    if (!tree) {
-        if (err && errsz) {
-            if (ctx.cancelled)
-                snprintf(err, errsz, "scan cancelled");
-            else if (ctx.oom)
-                snprintf(err, errsz, "out of memory");
-            else
-                snprintf(err, errsz, "%s: could not scan", root);
-        }
+
+    ScanPool pool;
+    memset(&pool, 0, sizeof pool);
+    pool.prog = prog;
+    pthread_mutex_init(&pool.hl_lock, NULL);
+    pthread_mutex_init(&pool.lock, NULL);
+    pthread_cond_init(&pool.work_cv, NULL);
+
+    ScanTask *root_task = calloc(1, sizeof *root_task);
+    if (!root_task) {
+        pthread_cond_destroy(&pool.work_cv);
+        pthread_mutex_destroy(&pool.lock);
+        pthread_mutex_destroy(&pool.hl_lock);
+        if (err && errsz) snprintf(err, errsz, "out of memory");
         return NULL;
     }
+    root_task->path = dup_str(root);
+    root_task->name = dup_str(root);
+    root_task->depth = 0;
+    root_task->parent = NULL;
+    if (!root_task->path || !root_task->name) {
+        free(root_task->path);
+        free(root_task->name);
+        free(root_task);
+        pthread_cond_destroy(&pool.work_cv);
+        pthread_mutex_destroy(&pool.lock);
+        pthread_mutex_destroy(&pool.hl_lock);
+        if (err && errsz) snprintf(err, errsz, "out of memory");
+        return NULL;
+    }
+    pool.root_task = root_task;
+    pool.all = root_task;
+    pool.qhead = pool.qtail = root_task;
+
+    Worker workers[8];
+    pthread_t tids[8];
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int nw = ncpu > 1 ? (int)ncpu : 1;
+    if (nw > 4) nw = 4;
+    if (nw < 1) nw = 1;
+    for (int i = 0; i < nw; i++) memset(&workers[i], 0, sizeof workers[i]);
+
+    int started = 0;
+    for (int i = 1; i < nw; i++) {
+        workers[i].pool = &pool;
+        if (pthread_create(&tids[i], NULL, worker_main, &workers[i]) == 0)
+            started++;
+        else
+            workers[i].pool = NULL;
+    }
+    if (started == 0) {
+        /* Could not spawn helpers: scan on this thread. */
+        workers[0].pool = &pool;
+        worker_main(&workers[0]);
+    } else {
+        workers[0].pool = &pool;
+        /* The main thread also works as a scanner. */
+        worker_main(&workers[0]);
+    }
+    for (int i = 1; i < nw; i++) {
+        if (workers[i].pool) pthread_join(tids[i], NULL);
+    }
+    for (int i = 0; i < nw; i++) {
+        if (workers[i].pool) local_flush(&pool, &workers[i]);
+    }
+
+    /* Wait for completion: workers leave when root is set or aborted. Since
+     * every worker (including this thread) only exits after root/abort, the
+     * pool is settled here. */
+    DiskNode *tree = pool.root;
+    bool cancelled = pool.cancelled;
+    bool oom = pool.oom;
+    if (tree && cancelled) {
+        /* Cancellation won the race; discard the partial tree. */
+        disk_node_free(tree);
+        tree = NULL;
+        pool.root = NULL;
+        pool.root_task->node = NULL;
+    }
+    if (!tree) {
+        if (pool.root_task && pool.root_task->node) {
+            disk_node_free(pool.root_task->node);
+            pool.root_task->node = NULL;
+        }
+        if (err && errsz) {
+            if (cancelled) snprintf(err, errsz, "scan cancelled");
+            else if (oom) snprintf(err, errsz, "out of memory");
+            else snprintf(err, errsz, "%s: could not scan", root);
+        }
+    }
+
+    for (ScanTask *t = pool.all; t;) {
+        ScanTask *next = t->anext;
+        /* Tasks that never merged into their parent still own a partial
+         * node after an abort or OOM; drop it here so nothing leaks. */
+        if (t != pool.root_task && t->node) {
+            disk_node_free(t->node);
+            t->node = NULL;
+        }
+        free(t->path);
+        free(t->name);
+        free(t);
+        t = next;
+    }
+    hl_free(&pool.hl);
+    pthread_cond_destroy(&pool.work_cv);
+    pthread_mutex_destroy(&pool.lock);
+    pthread_mutex_destroy(&pool.hl_lock);
     return tree;
 }
 
