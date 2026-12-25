@@ -26,9 +26,9 @@ Cairo renderer are its own, in a few thousand lines of readable C.
 - **Responsive scans** — scanning runs in a worker thread with atomic
   cancellation; Rescan or F5 starts a fresh scan, and the previous result
   stays visible until the new one finishes.
-- **Constellation-aware** — publishes a contract-v1 `status.json`, shows
+- **Constellation-aware** — publishes a contract-v1 `status.json` and exposes
   sibling ATLAS nodes (Terminal, ATEX, AT-Find, Edit, Monitor) passively from
-  their status files, and has `--status`/`--mesh` CLI views.
+  their status files through the `--status`/`--mesh` CLI views.
 - **Safe by default** — validated JSON output (invalid UTF-8 escaped), bounded
   reads of sibling status files, atomic state writes, and unreadable
   subtrees/stat failures recorded as error counts instead of aborting a scan.
